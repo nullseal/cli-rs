@@ -1,10 +1,13 @@
 pub mod check;
 pub mod display;
 pub mod get;
+pub mod get_share;
+pub mod local_tcp;
 pub mod log;
 pub mod manage;
 pub mod p2p_stages;
 pub mod share;
+pub mod share_create;
 pub mod sync_flow;
 pub mod sync_tcp;
 
@@ -16,8 +19,8 @@ pub mod sync_tcp;
 pub(crate) fn with_conn_hint(e: crate::api::ApiError) -> anyhow::Error {
     use crate::api::ApiError;
     match &e {
-        ApiError::RequestFailed { .. } | ApiError::Network(_) => anyhow::anyhow!(
-            "{e}\nHint: run `nullseal check server` to diagnose connectivity (add -s <url> if you use a custom server)."
+        ApiError::RequestFailed { .. } | ApiError::Network(_) | ApiError::BadAnswer { .. } => anyhow::anyhow!(
+            "{e}\nHint: run `nullseal check server` to diagnose connectivity."
         ),
         _ => anyhow::anyhow!("{e}"),
     }
@@ -66,12 +69,37 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".eml", ".msg", ".mbox",
 ];
 
-pub fn is_safe_extension(filename: &str) -> bool {
-    let ext = std::path::Path::new(filename)
+/// The extension rule shared by `share`, `manage` and the receive check.
+/// Env files (.env, .env.local, .env.production …) have unbounded suffixes;
+/// they all normalise to ".env" so a single allow-list entry covers the family
+/// (mirrors the web client and core). No extension gives "".
+pub(crate) fn file_extension(filename: &str) -> String {
+    let base = std::path::Path::new(filename)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if base == ".env" || base.starts_with(".env.") {
+        return ".env".to_string();
+    }
+    std::path::Path::new(filename)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-        .unwrap_or_default();
-    SUPPORTED_EXTENSIONS.contains(&ext.as_str())
+        .unwrap_or_default()
+}
+
+/// The sender's rule, word for word: an empty extension or a listed one is safe.
+pub fn is_safe_extension(filename: &str) -> bool {
+    let ext = file_extension(filename);
+    ext.is_empty() || SUPPORTED_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// The question asked before saving a file with an uncommon extension. The name
+/// came from the other side, so it is shown escaped (task 160).
+fn uncommon_extension_prompt(filename: &str) -> String {
+    format!(
+        "Warning: \"{}\" has an uncommon extension. Save anyway? [y/N] ",
+        crate::transfer::engine::escape_name(filename)
+    )
 }
 
 pub fn confirm_unsafe_file(filename: &str) -> anyhow::Result<()> {
@@ -82,10 +110,7 @@ pub fn confirm_unsafe_file(filename: &str) -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() {
         return Ok(());
     }
-    eprint!(
-        "{}Warning: \"{}\" has an uncommon extension. Save anyway? [y/N] ",
-        log::MARGIN, filename
-    );
+    eprint!("{}{}", log::MARGIN, uncommon_extension_prompt(filename));
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     if !input.trim().eq_ignore_ascii_case("y") {
@@ -94,21 +119,35 @@ pub fn confirm_unsafe_file(filename: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The highest `(n)` [`deduplicate_path`] tries.
+const MAX_COPIES: u32 = 999;
+
 /// If `path` already exists, append (1), (2), … before the extension until unique.
-pub fn deduplicate_path(path: std::path::PathBuf) -> std::path::PathBuf {
+///
+/// Task 160: after the last try it is an error and nothing is written; it never
+/// hands back `path` itself, which a caller would then save over (or, with a
+/// link there, through).
+pub fn deduplicate_path(path: std::path::PathBuf) -> anyhow::Result<std::path::PathBuf> {
+    deduplicate_within(path, MAX_COPIES)
+}
+
+fn deduplicate_within(path: std::path::PathBuf, max_copies: u32) -> anyhow::Result<std::path::PathBuf> {
     if !path.exists() {
-        return path;
+        return Ok(path);
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let parent = path.parent().unwrap_or(std::path::Path::new("."));
-    for i in 1..1000 {
+    for i in 1..=max_copies {
         let candidate = parent.join(format!("{stem} ({i}){ext}"));
         if !candidate.exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    path
+    anyhow::bail!(
+        "Cannot save \"{}\": it and all of its \"(1)\" to \"({max_copies})\" copies already exist. Nothing was written.",
+        crate::transfer::engine::escape_path(&path)
+    )
 }
 
 /// Human display for a server size limit (task 056): exact MiB/KiB multiples
@@ -142,5 +181,142 @@ pub fn format_size(bytes: usize) -> String {
         format!("{:.2} KB", b / KB)
     } else {
         format!("{} B", bytes)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ApiError;
+
+    #[test]
+    fn the_extension_prompt_shows_a_name_with_control_characters_escaped() {
+        assert_eq!(
+            uncommon_extension_prompt("a.xyz"),
+            "Warning: \"a.xyz\" has an uncommon extension. Save anyway? [y/N] "
+        );
+        let hostile = uncommon_extension_prompt("x\u{1b}[2J\u{202e}y.exe");
+        assert!(!hostile.contains('\u{1b}') && !hostile.contains('\u{202e}'), "{hostile:?}");
+        assert!(hostile.contains("x\\u{1b}[2J\\u{202e}y.exe"), "{hostile}");
+    }
+
+    #[test]
+    fn a_free_name_is_kept_and_a_taken_one_gets_the_next_free_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.txt");
+        assert_eq!(deduplicate_path(target.clone()).unwrap(), target, "nothing there: the path itself");
+        std::fs::write(&target, b"1").unwrap();
+        assert_eq!(deduplicate_path(target.clone()).unwrap(), dir.path().join("a (1).txt"));
+        std::fs::write(dir.path().join("a (1).txt"), b"2").unwrap();
+        assert_eq!(deduplicate_path(target).unwrap(), dir.path().join("a (2).txt"));
+        let bare = dir.path().join("noext");
+        std::fs::write(&bare, b"x").unwrap();
+        assert_eq!(deduplicate_path(bare).unwrap(), dir.path().join("noext (1)"));
+    }
+
+    fn listing(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// Task 160: after the last try there is an error, never the original path.
+    #[test]
+    fn when_every_copy_is_taken_the_result_is_an_error_not_the_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.txt");
+        std::fs::write(&target, b"original").unwrap();
+        for i in 1..=3 {
+            std::fs::write(dir.path().join(format!("a ({i}).txt")), b"copy").unwrap();
+        }
+        let before = listing(dir.path());
+        let err = deduplicate_within(target.clone(), 3).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("Cannot save \"{}\": it and all of its \"(1)\" to \"(3)\" copies already exist. Nothing was written.", target.display())
+        );
+        assert_eq!(listing(dir.path()), before, "nothing was created");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        // One more free slot and the same call succeeds: the limit is exact.
+        std::fs::remove_file(dir.path().join("a (3).txt")).unwrap();
+        assert_eq!(deduplicate_within(target, 3).unwrap(), dir.path().join("a (3).txt"));
+    }
+
+    #[test]
+    fn the_production_limit_is_999_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f.txt");
+        std::fs::write(&target, b"o").unwrap();
+        for i in 1..=999 {
+            std::fs::write(dir.path().join(format!("f ({i}).txt")), b"c").unwrap();
+        }
+        let err = deduplicate_path(target.clone()).unwrap_err().to_string();
+        assert!(err.contains("\"(999)\"") && err.ends_with("Nothing was written."), "{err}");
+        assert_eq!(listing(dir.path()).len(), 1000, "nothing was created");
+        std::fs::remove_file(dir.path().join("f (999).txt")).unwrap();
+        assert_eq!(deduplicate_path(target).unwrap(), dir.path().join("f (999).txt"));
+    }
+
+    #[test]
+    fn the_exhausted_error_shows_the_path_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a\u{1b}b.txt");
+        std::fs::write(&target, b"o").unwrap();
+        std::fs::write(dir.path().join("a\u{1b}b (1).txt"), b"c").unwrap();
+        let err = deduplicate_within(target, 1).unwrap_err().to_string();
+        assert!(!err.contains('\u{1b}') && err.contains("a\\u{1b}b.txt"), "{err}");
+    }
+
+    /// The hint names `check server` and nothing about `-s <url>`: the product
+    /// describes the owner's own server (task 153).
+    #[test]
+    fn the_connectivity_hint_is_the_check_server_sentence_alone() {
+        let e = with_conn_hint(ApiError::RequestFailed { status: 500, url: "http://core/x".into() });
+        let shown = e.to_string();
+        assert!(
+            shown.ends_with("\nHint: run `nullseal check server` to diagnose connectivity."),
+            "{shown}"
+        );
+        assert!(!shown.contains("-s <url>") && !shown.contains("custom server"), "{shown}");
+    }
+
+    #[test]
+    fn an_extension_is_safe_when_listed_in_any_case() {
+        for (name, safe) in [("a.txt", true), ("A.TXT", true), ("dir/a.Md", true), ("a.exe", false), ("Dockerfile", true), (".gitignore", true), (".env", true), (".env.local", true), (".ENV.Production", true), ("evil.", false), ("dir/Makefile", true)] {
+            assert_eq!(is_safe_extension(name), safe, "{name}");
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_size_is_shown_in_the_largest_unit_it_reaches_with_two_decimals() {
+        for (bytes, want) in [
+            (0usize, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.00 KB"),
+            (1536, "1.50 KB"),
+            (1024 * 1024, "1.00 MB"),
+            (1024 * 1024 * 1024, "1.00 GB"),
+            (3 * 1024 * 1024 * 1024 / 2, "1.50 GB"),
+            (1024 * 1024 * 1024 * 1024, "1.00 TB"),
+            (5 * 1024 * 1024 * 1024 * 1024, "5.00 TB"),
+        ] {
+            assert_eq!(format_size(bytes), want, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn a_limit_is_a_whole_number_only_when_it_is_an_exact_multiple() {
+        for (bytes, want) in [
+            (10 * 1024 * 1024u64, "10 MB"),
+            (512 * 1024, "512 KB"),
+            (1024, "1 KB"),
+            (1024 * 1024, "1 MB"),
+            (1536, "1.50 KB"),
+            (1024 * 1024 + 1, "1.00 MB"),
+            (100, "100 B"),
+            (0, "0 B"),
+        ] {
+            assert_eq!(format_limit(bytes), want, "{bytes}");
+        }
     }
 }

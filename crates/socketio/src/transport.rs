@@ -7,6 +7,7 @@ use tokio_tungstenite::{
     tungstenite::Message,
     MaybeTlsStream, WebSocketStream,
 };
+use std::time::Duration;
 use tokio::net::TcpStream;
 use futures_util::stream::{SplitSink, SplitStream};
 
@@ -16,6 +17,9 @@ use crate::client::WsTransport;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// How long a WebSocket connect may take, the TCP connect, TLS and the HTTP upgrade together (row 71).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A real WebSocket transport backed by `tokio-tungstenite`.
 pub struct TungsteniteWs {
     sink: SplitSink<WsStream, Message>,
@@ -23,9 +27,18 @@ pub struct TungsteniteWs {
 }
 
 impl TungsteniteWs {
-    /// Connect to a WebSocket URL (ws:// or wss://).
+    /// Connect to a WebSocket URL (ws:// or wss://), within [`CONNECT_TIMEOUT`].
     pub async fn connect(url: &str) -> Result<Self> {
-        let (ws, _) = connect_async(url).await?;
+        Self::connect_within(url, CONNECT_TIMEOUT).await
+    }
+
+    /// [`Self::connect`] with its limit given: the TCP connect, the TLS handshake and the HTTP
+    /// upgrade together must finish inside `limit` (row 71: a server that accepts and never
+    /// answers held the command for good).
+    pub async fn connect_within(url: &str, limit: Duration) -> Result<Self> {
+        let (ws, _) = tokio::time::timeout(limit, connect_async(url))
+            .await
+            .map_err(|_| anyhow::anyhow!("WebSocket connect timed out after {} s", limit.as_secs_f32()))??;
         let (sink, stream) = ws.split();
         Ok(Self { sink, stream })
     }
@@ -105,5 +118,49 @@ mod tests {
         // Trailing slash on the base must not double up.
         let url2 = TungsteniteWs::build_url("https://nullseal.com/core/").unwrap();
         assert!(url2.starts_with("wss://nullseal.com/core/socket.io/"), "got {url2}");
+    }
+
+    /// Row 71: a server that accepts the TCP connection and never answers the upgrade ends the
+    /// connect at its limit, not never.
+    #[tokio::test]
+    async fn a_connect_to_a_server_that_never_answers_the_upgrade_ends_at_its_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_held, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let url = format!("ws://{addr}/socket.io/?EIO=4&transport=websocket");
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(5), TungsteniteWs::connect_within(&url, Duration::from_millis(300))).await;
+        let err = r.expect("still waiting after 5 s").err().expect("a silent server cannot be connected");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// The default wiring: `connect` gives a server that never answers the upgrade `CONNECT_TIMEOUT`,
+    /// not more. Paused clock, so the 10 s pass at once; the loopback listener only accepts and holds.
+    #[tokio::test(start_paused = true)]
+    async fn connect_ends_a_silent_upgrade_at_the_default_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_held, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let url = format!("ws://{addr}/socket.io/?EIO=4&transport=websocket");
+        let started = tokio::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(3600 * 24), TungsteniteWs::connect(&url))
+            .await
+            .expect("no connect limit applied");
+        let err = r.err().expect("a silent server cannot be connected");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+    }
+
+    /// The default limit is above the probe timeout `check` wraps it in (5 s) and not unbounded.
+    #[test]
+    fn the_connect_limit_is_ten_seconds() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
     }
 }

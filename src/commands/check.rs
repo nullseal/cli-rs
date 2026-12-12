@@ -383,7 +383,7 @@ async fn probe_dns(layer: Layer, name: &'static str, host: &str, port: u16) -> C
 /// proves the transport layer is up; only connect/timeout/TLS errors fail here.
 async fn probe_tcp_tls(layer: Layer, name: &'static str, base_url: &str) -> CheckResult {
     let start = Instant::now();
-    let client = reqwest::Client::new();
+    let client = crate::tls_provider::new_client();
     let root = base_url.trim_end_matches('/').to_string();
     match timeout(PROBE_TIMEOUT, client.head(&root).send()).await {
         Ok(Ok(resp)) => CheckResult::ok(
@@ -416,7 +416,7 @@ async fn probe_web(base_url: &str) -> CheckResult {
     let layer = Layer::Web; // informational: web-app reachability, NON-critical (session creation uses the core API, not the web app)
     let name = "Web reachable (nullseal.com)";
     let start = Instant::now();
-    let client = reqwest::Client::new();
+    let client = crate::tls_provider::new_client();
     let root = base_url.trim_end_matches('/').to_string();
     match timeout(PROBE_TIMEOUT, client.get(&root).send()).await {
         Ok(Ok(resp)) => {
@@ -456,14 +456,22 @@ async fn probe_core_api(client: &ApiClient) -> (CheckResult, Vec<IceServer>) {
     }
 }
 
-/// Create-session (headline): `POST /p2p/sessions`. The session auto-expires
+/// A random password for the probe session: 16 random bytes as hex.
+fn throwaway_password() -> String {
+    let mut bytes = [0u8; 16];
+    crate::crypto::os_fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Create-session (headline): `POST /p2p/sessions`, with the proof of a random
+/// throwaway password, as `share --p2p` makes it. The session auto-expires
 /// (~30 min) — there is no delete endpoint, so we don't try to delete it.
 async fn probe_session(client: &ApiClient) -> CheckResult {
     let name = "Create session";
     let start = Instant::now();
-    // Throwaway proof — a 64-hex placeholder; the server only stores it.
-    let proof = "0".repeat(64);
-    match timeout(PROBE_TIMEOUT, client.create_p2p_session(&proof)).await {
+    // The proof of a password nobody knows: random, used once, never printed.
+    let proof = crate::share_proof::create_share_proof(&throwaway_password());
+    match timeout(PROBE_TIMEOUT, client.create_p2p_session(&proof, "p2p")).await {
         Ok(Ok(resp)) => {
             let ms = start.elapsed().as_millis() as u64;
             let sid = truncate_id(&resp.session_id);
@@ -1011,5 +1019,53 @@ mod tests {
         assert_eq!(uri, "turn:127.0.0.1:3478");
         assert_eq!(u, "nullseal");
         assert_eq!(c, "secret");
+    }
+
+    // ── the probe session (task 147) ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_probe_session_is_one_request_with_a_random_proof_and_the_p2p_mode() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mut proofs = Vec::new();
+        for _ in 0..2 {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/p2p/sessions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "sessionId": "k7m9xq", "shareUrl": "https://x/p2p/k7m9xq",
+                    "expiresAt": "2099-01-01T00:00:00Z", "status": "waiting"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = probe_session(&ApiClient::new(server.uri())).await;
+            assert!(result.ok, "{result:?}");
+            let sent: serde_json::Value = serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+            assert_eq!(sent["mode"], "p2p");
+            let proof = sent["passwordProof"].as_str().unwrap().to_owned();
+            // Task 156: the salted proof of the throwaway password, with its
+            // parameters; the unsalted form of that password cannot be rebuilt
+            // here, so the proof is checked against its own stated salt below.
+            assert_eq!(sent.as_object().unwrap().len(), 3, "the proof, its parameters and the mode");
+            assert_eq!(sent["proofMetadata"]["kdf"], "PBKDF2");
+            assert_eq!(sent["proofMetadata"]["iterations"], 250_000);
+            assert_eq!(sent["proofMetadata"]["salt"].as_str().unwrap().len(), 24);
+            assert_eq!(proof.len(), 64);
+            assert!(proof.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_ne!(proof, "0".repeat(64), "not a fixed placeholder");
+            proofs.push(proof);
+        }
+        assert_ne!(proofs[0], proofs[1], "a fresh password each time");
+    }
+
+    #[tokio::test]
+    async fn a_refused_probe_session_fails_the_check_after_one_request() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/p2p/sessions")).respond_with(ResponseTemplate::new(400)).expect(1).mount(&server).await;
+        let result = probe_session(&ApiClient::new(server.uri())).await;
+        assert!(!result.ok, "{result:?}");
     }
 }

@@ -13,7 +13,7 @@
 #   the macOS SDK or osxcross toolchain. Vendored OpenSSL is compiled
 #   from source using Zig's C compiler targeting macOS.
 
-ARG RUST_VERSION=1.88
+ARG RUST_VERSION=1.100.1
 ARG ZIG_VERSION=0.14.1
 
 # ── Stage 1: toolchain ──────────────────────────────────────────────────────

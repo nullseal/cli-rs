@@ -1,14 +1,29 @@
 use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 
+mod answers;
 mod api;
+mod api_share;
 mod archive;
 mod commands;
 mod crypto;
+mod envelope;
+/// Wire-tap regression tests for the encryption invariant (CLAUDE.md).
+#[cfg(test)]
+mod encryption_invariant;
+/// Test-only fake core (HTTP routes + `/p2p` signaling) for the join-proof tests.
+#[cfg(test)]
+mod fake_core;
+mod get_route;
+mod ids;
 mod local;
 mod local_server;
 mod p2p;
 mod retry;
+mod safe_dir;
+mod share_proof;
+mod site;
+mod tls_provider;
 mod transfer;
 mod walker;
 mod webrtc;
@@ -38,7 +53,9 @@ mod webrtc;
       --exclude-from <F> Read gitignore-style patterns from a file (repeatable;
                          requires --zip or --sync; applied before --exclude)
   -t, --type <TYPE>      Type alias: txt | file | pwd | zip | sync
-  -T, --ttl <TTL>        Expiration: e.g. 1h, 24h, 3d, 7d (default: 24h, max: 7d)
+  -T, --ttl <TTL>        Expiration: e.g. 1h, 24h, 3d, 7d, or never (default: 24h;
+                         max: server-configured, default 7d; never requires the
+                         server's no-expiry opt-in; upload mode only)
   -1, --one-time         One-time read (always on for server shares)
   -a, --address <ADDR>   Bind address for local transfer
 
@@ -75,11 +92,12 @@ mod webrtc;
 \x1b[1;4mExamples:\x1b[0m
   nullseal share \"hello world\" -p mypass
   nullseal share \"secret\" -p mypass -T 1h
+  nullseal share \"secret\" -p mypass -T never
   nullseal share ./doc.pdf -p mypass --file
   nullseal share ./myfolder -p mypass --zip
   nullseal share ./myfolder -p mypass --zip --exclude '*.log' --exclude 'node_modules/'
   nullseal share ./myfolder -p mypass --sync --local
-  nullseal share ./myfolder -p mypass --sync --local -a 192.168.1.5:9000 \\
+  nullseal share ./myfolder -p mypass --sync --local -a 192.168.1.5 \\
       --exclude-from ~/.nullseal-ignore
   nullseal get <SYNC-URL> -p mypass -o ./mirror --replace-delete
   nullseal share \"secret\" -p mypass --p2p
@@ -154,7 +172,7 @@ enum Commands {
               help = "Bind address for local transfer (default: auto-detect)")]
         address: Option<String>,
         #[arg(short = 'T', long = "ttl",
-              help = "Expiration: e.g. 1h, 24h, 3d, 7d (default: 24h, max: 7d)")]
+              help = "Expiration: e.g. 1h, 24h, 3d, 7d, or never (default: 24h; max: server-configured, default 7d; never requires the server's no-expiry opt-in and applies to upload shares only)")]
         ttl: Option<String>,
         #[arg(short = '1', long = "one-time", default_value_t = true,
               help = "One-time read (always on for server shares)")]
@@ -371,6 +389,15 @@ async fn async_main() {
                 commands::log::error("--local and --upload are mutually exclusive");
                 std::process::exit(1);
             }
+            // `-T never` names a server-share property (task 080): outside
+            // upload mode there is no stored share, so it is a usage error.
+            // Numeric TTL forms keep their historical behavior on --p2p/--local
+            // (ignored). Checked here because the --local dispatch below never
+            // reaches share::run_inner's own gate.
+            if let Err(e) = commands::share::validate_ttl_mode(ttl.as_deref(), p2p, local) {
+                commands::log::error(&format!("{e}"));
+                std::process::exit(1);
+            }
             // Merge the folder-mode aliases into their booleans (task 058), the
             // same way `-m/--mode` is merged above. This MUST happen before every
             // validator below, or `-t zip` / `-t sync` would slip past each gate
@@ -424,7 +451,8 @@ async fn async_main() {
             } else if file {
                 "file"
             } else if pwd {
-                "password"
+                // `share` takes the flag word (`pwd`) and maps it to the wire word itself.
+                "pwd"
             } else {
                 "txt"
             };
@@ -504,11 +532,10 @@ async fn async_main() {
             commands::manage::run(owner_code, resolved_action, content, password, content_type_flag, None, &mut |s| commands::log::result(s)).await
         }
         Commands::Get { url, password, output, local, address, no_extract, replace_delete, yes } => {
-            let password = if pipe_mode {
-                password.unwrap_or_default()
-            } else {
-                password.unwrap_or_else(prompt_password)
-            };
+            // Asked for only when a flow needs it (task 120): an upload share is
+            // looked up first, so a wait or a missing share never prompts. In pipe
+            // mode there is no prompt: an empty password, which the length check refuses.
+            let mut ask = || commands::get::ask_for_password(pipe_mode, &mut prompt_password);
             if yes && !replace_delete {
                 commands::log::error("-y/--yes only applies to --replace-delete");
                 std::process::exit(1);
@@ -519,7 +546,7 @@ async fn async_main() {
                 if url.is_some() {
                     commands::display::warn("Ignoring URL argument — using local transfer.");
                 }
-                commands::get::run_local(password, output, address, extract_opts, &mut |s| commands::log::result(s)).await
+                commands::get::run_local(password.unwrap_or_else(&mut ask), output, address, extract_opts, &mut |s| commands::log::result(s)).await
             } else {
                 if address.is_some() {
                     commands::log::error("-a/--address requires --local");
@@ -529,7 +556,7 @@ async fn async_main() {
                     commands::log::error("Missing <URL>. Provide a share URL or use --local for local discovery.");
                     std::process::exit(1);
                 });
-                commands::get::run(url, password, output, None, relay_only, extract_opts, &mut |s| commands::log::result(s)).await
+                commands::get::run(url, password, &mut ask, output, None, relay_only, extract_opts, &mut |s| commands::log::result(s)).await
             }
         }
     };
@@ -538,5 +565,20 @@ async fn async_main() {
         // `error` is pipe-aware (suppressed in Pipe → exit code only).
         commands::log::error(&format!("{e}"));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// `-a` takes a bind IP only (the README and `--local` drop a port), so the
+    /// `--sync` example must not show one (task 153).
+    #[test]
+    fn the_sync_example_in_the_help_gives_a_bare_ip_to_dash_a() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--sync --local -a 192.168.1.5 \\\n"), "{help}");
+        assert!(!help.contains("192.168.1.5:9000"), "{help}");
     }
 }

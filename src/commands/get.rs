@@ -1,11 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use crate::api::{ApiClient, P2PVerifyError};
-use crate::crypto::{decrypt_bytes, decrypt_challenge, sha256_bytes, sha256_hex};
-use crate::webrtc::ReceiverPeer;
-use nullseal_p2p_control::control::P2PControl;
+use crate::api::ApiClient;
+use crate::crypto::sha256_bytes;
+use crate::transfer::engine::{escape_name, escape_path, received_file_path, received_folder_root, NameRefusal};
+use crate::transfer::protocol::TransferError;
+use crate::webrtc::{ReceiverPeer, SessionMode};
+use nullseal_p2p_control::control::{P2PControl, Role};
 use nullseal_p2p_control::transport::SocketIoTransport;
 use nullseal_socketio::transport::TungsteniteWs;
 
@@ -92,9 +94,41 @@ impl ExtractOpts {
     }
 }
 
+/// Task 234: an opener counts UTF-8 bytes (what key derivation sees), never scalar values.
+/// The password for this run: the one given with `-p`, or `ask`'s answer. Either
+/// way it must be long enough. `ask` is only called when nothing was given, so a
+/// flow that needs no password (a wait is running, the share is missing) never
+/// prompts.
+fn resolve_password(given: Option<&str>, ask: &mut dyn FnMut() -> String) -> Result<String> {
+    let password = match given {
+        Some(password) => password.to_owned(),
+        None => ask(),
+    };
+    if password.len() < MIN_PASSWORD_LEN {
+        bail!("Password must be at least {MIN_PASSWORD_LEN} characters.");
+    }
+    Ok(password)
+}
+
+/// What `get` does when it needs a password and none was given: in pipe mode
+/// there is no prompt, so an empty string (which the length check refuses);
+/// otherwise the prompt's answer. The prompt is not called in pipe mode.
+pub fn ask_for_password(pipe_mode: bool, prompt: &mut dyn FnMut() -> String) -> String {
+    if pipe_mode {
+        String::new()
+    } else {
+        prompt()
+    }
+}
+
+/// `get <url or id>`. `password` is what the user gave with `-p` (if anything) and
+/// `ask` is how to ask for one: an upload share is looked up first (task 120), so
+/// a missing share or a running wait is reported without ever asking.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     url_or_id: impl Into<String>,
-    password: impl Into<String>,
+    password: Option<String>,
+    ask: &mut dyn FnMut() -> String,
     output_dir: Option<String>,
     server: Option<String>,
     relay_only: bool,
@@ -102,44 +136,74 @@ pub async fn run(
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let url_or_id = url_or_id.into();
-    let password = password.into();
 
-    if password.len() < MIN_PASSWORD_LEN {
-        bail!("Password must be at least {MIN_PASSWORD_LEN} characters.");
+    // A password given up front is checked before anything else happens.
+    if let Some(given) = password.as_deref() {
+        resolve_password(Some(given), ask)?;
     }
 
-    match parse_share_url(&url_or_id) {
-        ParsedUrl::Server { id } => {
-            run_server(&id, &password, output_dir.as_deref(), server.as_deref(), extract_opts, log).await
+    // Where the argument goes (pure: `get_route::route`), then dispatch. A code
+    // of a length no share or session has is refused here, with no request.
+    match crate::get_route::route(parse_share_url(&url_or_id)).map_err(|e| anyhow::anyhow!(e))? {
+        crate::get_route::Route::Server(id) => {
+            run_server(&id, password, ask, output_dir.as_deref(), server.as_deref(), extract_opts, log).await
         }
-        ParsedUrl::P2p { id } => {
-            run_p2p(&id, &password, output_dir.as_deref(), server.as_deref(), relay_only, extract_opts, false, log).await
-        }
-        // A /sync/ link routes to the same session flow, only with the
-        // expectation flipped — so a mismatch between the link and the sender's
-        // hello is reported instead of guessed at (spec §3a).
-        ParsedUrl::Sync { id } => {
-            run_p2p(&id, &password, output_dir.as_deref(), server.as_deref(), relay_only, extract_opts, true, log).await
-        }
-        ParsedUrl::BareId { id } => {
-            // Try server first; if not found, fall back to P2P. A bare id never
-            // resolves to sync — sync links are always full URLs online.
-            let result = run_server(&id, &password, output_dir.as_deref(), server.as_deref(), extract_opts, log).await;
-            if matches!(&result, Err(e) if e.to_string().contains("not found")) {
-                return run_p2p(&id, &password, output_dir.as_deref(), server.as_deref(), relay_only, extract_opts, false, log).await;
-            }
-            result
+        crate::get_route::Route::P2p { id, expect_sync } => {
+            let password = resolve_password(password.as_deref(), ask)?;
+            run_p2p(&id, &password, output_dir.as_deref(), server.as_deref(), relay_only, extract_opts, expect_sync, log).await
         }
     }
 }
 
-/// Save a received `file`-type payload to `dir`, auto-extracting folder shares.
+/// Task 144, 160: where a received name may land, decided before anything touches
+/// the disk (no I/O). `Ok((target, extract_into))`: the file's path under `dir`,
+/// and for a folder share that will be extracted the folder it extracts into. A
+/// name that is not one plain, portable name is refused, never trimmed to something
+/// that would pass; the refusal carries the reason the sender is told.
 ///
 /// A share is a *folder share* only when the sender marked it with
 /// `archive::FOLDER_MIME` in `FileMetadata.mimeType` — a plain user-sent `.zip`
 /// (CLI sends `application/octet-stream`, web sends the browser MIME) is saved
-/// as-is, never extracted. On successful extraction the archive is deleted; on
-/// a refused/failed extraction the archive is kept and named in the error.
+/// as-is, never extracted.
+fn vet_received_name(
+    filename: &str,
+    mime_type: &str,
+    dir: &Path,
+    opts: ExtractOpts,
+) -> std::result::Result<(PathBuf, Option<PathBuf>), NameRefusal> {
+    let is_folder_share =
+        mime_type == crate::archive::FOLDER_MIME && filename.to_lowercase().ends_with(".zip");
+    let refuse = |e: TransferError| NameRefusal::new(filename, &e);
+    let target = received_file_path(dir, filename).map_err(refuse)?;
+    let extract_into = if is_folder_share && !opts.no_extract {
+        Some(received_folder_root(dir, filename).map_err(refuse)?)
+    } else {
+        None
+    };
+    Ok((target, extract_into))
+}
+
+/// The name check for a whole received payload, as soon as its details are known
+/// (the first frame, before any chunk): only a `file` payload has a name. The
+/// recipient of a P2P or `--local` transfer runs it first and, when it refuses,
+/// tells the sender (task 160) instead of downloading what it will not save.
+fn vet_payload(
+    content_type: &str,
+    file_metadata: Option<&serde_json::Value>,
+    dir: &str,
+    opts: ExtractOpts,
+) -> std::result::Result<(), NameRefusal> {
+    let (true, Some(fm)) = (content_type == "file", file_metadata) else {
+        return Ok(());
+    };
+    let (filename, mime) = (fm["filename"].as_str().unwrap_or("received_file"), fm["mimeType"].as_str().unwrap_or(""));
+    vet_received_name(filename, mime, Path::new(dir), opts).map(|_| ())
+}
+
+/// Save a received `file`-type payload to `dir`, auto-extracting folder shares.
+///
+/// On successful extraction the archive is deleted; on a refused/failed
+/// extraction the archive is kept and named in the error.
 fn save_received_file(
     decrypted: &[u8],
     filename: &str,
@@ -147,51 +211,191 @@ fn save_received_file(
     dir: &str,
     opts: ExtractOpts,
 ) -> Result<()> {
-    let filepath = super::deduplicate_path(PathBuf::from(dir).join(filename));
-    super::confirm_unsafe_file(filename)?;
-    std::fs::write(&filepath, decrypted)?;
+    // Task 144: the name comes from the other side. Decide where it may land
+    // before anything touches the disk.
+    let (target, extract_into) = vet_received_name(filename, mime_type, Path::new(dir), opts)?;
 
-    let is_folder_share =
-        mime_type == crate::archive::FOLDER_MIME && filename.to_lowercase().ends_with(".zip");
-    if !is_folder_share || opts.no_extract {
-        super::log::step(&format!("Saved: {}", filepath.display()));
+    let filepath = super::deduplicate_path(target)?;
+    super::confirm_unsafe_file(filename)?;
+    write_new_file(&filepath, decrypted, filename)?;
+    #[cfg(test)]
+    let _ = crate::safe_dir::fire("saved", &filepath);
+
+    let Some(dest) = extract_into else {
+        super::log::step(&format!("Saved: {}", escape_path(&filepath)));
         return Ok(());
-    }
+    };
 
     // Destination keeps the sender's folder name: `<folder>.zip` → `./<folder>/`.
     // A populated destination is merge-overwritten silently (task 058, spec §3).
-    let dest = PathBuf::from(dir).join(&filename[..filename.len() - ".zip".len()]);
-    match crate::archive::extract(&filepath, &dest) {
+    match crate::archive::extract_slice(decrypted, &filepath, &dest) {
         Ok(summary) => {
             for link in &summary.skipped_symlinks {
-                super::display::warn(&format!("Skipping symlink in archive: {}", link.display()));
+                super::display::warn(&format!("Skipping symlink in archive: {}", escape_path(link)));
             }
             std::fs::remove_file(&filepath)?;
             // `--replace-delete` also mirrors deletions on a zip share: after
             // extraction, remove destination files the archive did not contain.
             let deleted = if opts.replace_delete {
-                super::sync_flow::prune_extras(&dest, &summary.written)?
+                super::sync_flow::prune_extras_in(&summary.root, &summary.written, &summary.written_ids)?
             } else {
                 0
             };
             super::log::step(&format!(
                 "Extracted into {} — {} file(s) written, {deleted} deleted",
-                dest.display(),
+                escape_path(&dest),
                 summary.file_count,
             ));
             Ok(())
         }
         Err(e) => Err(anyhow::anyhow!(
             "{e}\nThe received archive was kept at \"{}\" (extract it manually, or re-run with --no-extract to keep the zip).",
-            filepath.display()
+            escape_path(&filepath)
         )),
     }
+}
+
+/// Write a received file to `path`, which must not exist yet.
+///
+/// `create_new` refuses any existing entry, a symlink included (a dangling one
+/// too, which `exists()` reports as absent): a link already sitting in `-o`
+/// is never followed to a place outside it. It also closes the gap between
+/// `deduplicate_path`'s check and the write. This is the only place in this file
+/// where a received file's bytes are written.
+fn write_new_file(path: &Path, bytes: &[u8], name: &str) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!(
+                "Refused to save the received file \"{}\": something is already at the place it would be saved (a link, or a file that appeared there). Nothing was written.",
+                escape_name(name)
+            )
+        } else {
+            anyhow::Error::from(e)
+        }
+    })?;
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 /// The metadata frame the sender sends for a direct folder sync (task 058).
 /// Detected by `contentType == "sync"`; the sync protocol's own hello frame
 /// inside the channel is what finally decides the mode (spec §3a).
 const SYNC_CONTENT_TYPE: &str = "sync";
+
+/// How long a recipient that refused a name waits, after queuing the sealed
+/// refusal, for its event loop to flush it and close (task 160).
+const REFUSAL_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a recipient that confirmed the payload keeps its DataChannel open for the sender to close
+/// it (task 166): the sender closes it on seeing the confirmation, which tells the recipient that
+/// the frame arrived. Closing at once could lose the last frame.
+const CONFIRMED_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam (task 166): how long the current thread's online recipient's save takes (the save runs
+    /// on a blocking thread, so it is read here and moved into it).
+    static SAVE_PAUSE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// The verbose line of a confirmation that could not be put on the channel (task 166 review).
+fn say_if_the_confirmation_was_not_sent(sent: Result<()>) {
+    if let Err(e) = sent {
+        super::log::event(&format!("could not send the confirmation: {e}"));
+    }
+}
+
+/// Test-only record of the recipient's hold (task 166): when the confirmation was sent and when the
+/// recipient closed its channel, so a test can see that the channel stayed usable for the sender
+/// in between (a recipient that closed at once would show no gap).
+#[cfg(test)]
+pub(crate) mod hold_seen {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static SEEN: Cell<(Option<Instant>, Option<Instant>)> = const { Cell::new((None, None)) };
+    }
+
+    pub(crate) fn confirmed() {
+        SEEN.with(|s| s.set((Some(Instant::now()), None)));
+    }
+
+    pub(crate) fn closing() {
+        SEEN.with(|s| s.set((s.get().0, Some(Instant::now()))));
+    }
+
+    /// How long the channel was held between the confirmation and the close, and forget it.
+    pub(crate) fn take() -> Option<Duration> {
+        SEEN.with(|s| match s.replace((None, None)) {
+            (Some(confirmed), Some(closed)) => Some(closed.duration_since(confirmed)),
+            _ => None,
+        })
+    }
+}
+
+/// Dropped, it restores the production save time.
+#[cfg(test)]
+pub(crate) struct SavePauseGuard;
+
+/// Test seam (task 166): make the current thread's online recipient's save take `pause` longer.
+#[cfg(test)]
+pub(crate) fn save_pause_for_test(pause: Option<std::time::Duration>) -> SavePauseGuard {
+    SAVE_PAUSE.with(|p| p.set(pause));
+    SavePauseGuard
+}
+
+#[cfg(test)]
+impl Drop for SavePauseGuard {
+    fn drop(&mut self) {
+        SAVE_PAUSE.with(|p| p.set(None));
+    }
+}
+
+/// The decrypted content does not hash to the `contentChecksum` in the sender's first
+/// frame (task 163). Final, like the web recipient's (task 162): the sender counted the
+/// transfer as done once it had sent everything, so a retry cannot succeed. Nothing is
+/// written, there is no retry, and the command ends with this sentence.
+#[derive(Debug, PartialEq, Eq)]
+struct ChecksumMismatch;
+
+impl std::fmt::Display for ChecksumMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The received content did not match the sender's checksum, so nothing was saved. \
+             Ask the sender to share again.",
+        )
+    }
+}
+
+impl std::error::Error for ChecksumMismatch {}
+
+/// Check the fully assembled content against the checksum of the first frame. A frame
+/// without one (an empty string) is not checked. The hash is of the whole buffer, so it
+/// is resume-safe: chunks re-sent on a reconnect are never counted twice. (Bug 024-B)
+fn verify_checksum(expected: &str, content: &[u8]) -> std::result::Result<(), ChecksumMismatch> {
+    if expected.is_empty() || sha256_bytes(content) == expected {
+        Ok(())
+    } else {
+        Err(ChecksumMismatch)
+    }
+}
+
+/// Core ended the session while the single payload was arriving (task 185): a code
+/// `answers::ends_a_live_transfer` accepts (`session_deleted`, `evicted`, `invalid_payload`,
+/// `session_unavailable`). The session is
+/// gone, so no retry or re-join can follow: the command ends with core's sentence.
+#[derive(Debug, PartialEq, Eq)]
+struct CoreEnded(String);
+
+impl std::fmt::Display for CoreEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CoreEnded {}
 
 /// Sentinel error used to hand a live DataChannel over from the single-payload
 /// receive loop to the sync receiver: the metadata frame is only seen deep inside
@@ -204,26 +408,25 @@ const SYNC_HANDOVER: &str = "__nullseal_sync_handover__";
 /// answer with our own so each direction has its own keyed stream.
 async fn receive_sync(
     receiver: &mut crate::webrtc::ReceiverPeer,
+    core_errors: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     password: &str,
     output_dir: Option<&str>,
     sender_meta: &crate::crypto::StreamEncryptionMetadata,
     opts: ExtractOpts,
+    on_data: &mut dyn FnMut(),
 ) -> Result<()> {
-    use super::sync_flow::{ReceiverWire, Sealer, Unsealer};
+    use super::sync_flow::{CoreWatch, ReceiverWire, Sealer};
 
-    let sealer = Sealer::new(password);
+    let mut sealer = Sealer::new(password);
     receiver
         .send_frame(
-            serde_json::json!({
-                "type": "syncMeta",
-                "streamEncryptionMetadata": sealer.metadata(),
-            })
-            .to_string(),
+            super::sync_flow::sync_answer_frame(&sealer.metadata()),
         )
         .await?;
 
-    let mut wire =
-        ReceiverWire { peer: receiver, sealer, unsealer: Unsealer::new(sender_meta, password)? };
+    // (`unsealer_for` also binds the sender's hello: this side's first sealed frame echoes it.)
+    let unsealer = sealer.unsealer_for(sender_meta, password)?;
+    let mut wire = ReceiverWire { peer: receiver, sealer, unsealer, on_data, core: CoreWatch::new(core_errors) };
     run_sync_receive(&mut wire, output_dir, opts).await
 }
 
@@ -253,9 +456,12 @@ async fn run_sync_receive<W: super::sync_flow::Wire>(
 
 // ── Server mode ───────────────────────────────────────────────────────────────
 
+/// An upload share: look it up (`access`), ask for the password only if there is
+/// one to try, then `open` with the proof.
 async fn run_server(
     share_id: &str,
-    password: &str,
+    given_password: Option<String>,
+    ask: &mut dyn FnMut() -> String,
     output_dir: Option<&str>,
     server: Option<&str>,
     extract_opts: ExtractOpts,
@@ -263,45 +469,36 @@ async fn run_server(
 ) -> Result<()> {
     let client = ApiClient::new(server_url(server)?);
 
-    // Step 1: fetch metadata (includes encrypted challenge + verifyId)
-    super::log::event(&format!("fetching metadata for share {share_id}"));
-    let metadata = client.get_share_metadata(share_id).await.map_err(super::with_conn_hint)?;
+    // Task 120: the share is looked up before any password is asked for.
+    super::log::event(&format!("looking up share {share_id}"));
+    let access = client.get_share_access(share_id).await.map_err(super::get_share::call_error)?;
+    let opened = super::get_share::open(&client, share_id, &access.proof_metadata, access.retry_after_secs, &mut || {
+        resolve_password(given_password.as_deref(), ask)
+    })
+    .await?;
+    deliver(&opened.content, &opened.kind, output_dir, extract_opts, log)
+}
 
-    // Step 2: decrypt challenge to prove password knowledge
-    super::log::event("verifying password (challenge)");
-    let answer = decrypt_challenge(
-        &metadata.encrypted_challenge,
-        &metadata.challenge_metadata,
-        password,
-    )
-    .map_err(|_| anyhow::anyhow!("Wrong password or corrupted data"))?;
-
-    // Step 3: submit answer to get payload (server auto-consumes one-time shares)
-    super::log::event("fetching encrypted payload");
-    let payload = client.get_share_payload(share_id, &answer, &metadata.verify_id).await?;
-    let spinner = super::display::Spinner::start("Decrypting…");
-    let decrypted = decrypt_bytes(&payload.encrypted_payload, &payload.encryption_metadata, password)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    drop(spinner);
-    super::display::status(&format!("Decrypted successfully ({})", super::format_size(decrypted.len())));
-
-    let actual_checksum = sha256_bytes(&decrypted);
-    if actual_checksum != payload.content_checksum {
-        super::display::warn("Content integrity check failed. This share may have been tampered with.");
-        if !metadata.one_time_read {
-            let _ = client.report_malformed(share_id).await;
-        }
+/// What a decrypted share becomes: a saved file (a folder archive is extracted),
+/// or text printed through `log`.
+///
+/// Task 165: `kind` is what the sender sealed, never what the server reported, so
+/// the name rules, the folder decision, the extraction and `--replace-delete` run
+/// on sealed values.
+fn deliver(
+    decrypted: &[u8],
+    kind: &crate::envelope::Kind,
+    output_dir: Option<&str>,
+    extract_opts: ExtractOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    if let crate::envelope::Kind::File { filename, mime_type } = kind {
+        let dir = output_dir.unwrap_or(".");
+        save_received_file(decrypted, filename, mime_type, dir, extract_opts)?;
+        return Ok(());
     }
 
-    if payload.content_type == "file" {
-        if let Some(fm) = &payload.file_metadata {
-            let dir = output_dir.unwrap_or(".");
-            save_received_file(&decrypted, &fm.filename, &fm.mime_type, dir, extract_opts)?;
-            return Ok(());
-        }
-    }
-
-    log(std::str::from_utf8(&decrypted).unwrap_or("(binary data)"));
+    log(std::str::from_utf8(decrypted).unwrap_or("(binary data)"));
     Ok(())
 }
 
@@ -315,9 +512,10 @@ async fn run_p2p(
     server: Option<&str>,
     relay_only: bool,
     extract_opts: ExtractOpts,
-    // True when the link was a `/sync/<id>` one. Only used to report a
-    // link-vs-hello mismatch — the sender's declaration always wins.
-    expect_sync: bool,
+    // What the link said: `Some(true)` for a `/sync/<id>` one, `Some(false)` for a
+    // `/p2p/<id>` one, `None` for a bare typed code (no expectation). Only used
+    // to report a link-vs-hello mismatch — the sender's declaration always wins.
+    expect_sync: Option<bool>,
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let base = server_url(server)?;
@@ -325,7 +523,7 @@ async fn run_p2p(
 
     // 1. Check session status
     super::log::event(&format!("joining session {session_id} as recipient"));
-    let session = client.get_p2p_session(session_id).await.map_err(super::with_conn_hint)?;
+    let session = client.get_p2p_session(session_id).await.map_err(crate::answers::lookup_error)?;
     if session.status == "expired" {
         bail!("Session is expired or unavailable.");
     }
@@ -337,18 +535,19 @@ async fn run_p2p(
         bail!("Session is no longer available.");
     }
 
-    // 2. Verify password
+    // 2. Verify password: the proof is derived from the session's own salt and
+    //    iteration count (task 156). Its fence runs first, so parameters this
+    //    build refuses end here as an error, never as a wrong-password answer and
+    //    with no verify request.
     super::log::event("verifying password");
-    let proof = sha256_hex(password);
-    client.verify_p2p_session(session_id, &proof).await.map_err(|e| match e {
-        P2PVerifyError::WrongPassword { attempts_left } => {
-            anyhow::anyhow!("Wrong password. {attempts_left} attempt(s) left.")
-        }
-        P2PVerifyError::IpBlocked => {
-            anyhow::anyhow!("Too many failed attempts. Try again in 1 hour.")
-        }
-        P2PVerifyError::Api(api_err) => anyhow::anyhow!("{api_err}"),
-    })?;
+    let proof = crate::share_proof::derive_share_proof(password, &session.proof_metadata)?;
+    client
+        .verify_p2p_session(session_id, &proof)
+        .await
+        .map_err(|e| anyhow::anyhow!(crate::answers::verify_error_message(e)))?;
+
+    // The first wait for the sender ends at the session's expiry (task 163).
+    let expiry_at = super::p2p_stages::session_deadline(&session.expires_at, session.core_date.as_deref());
 
     // 3. Fetch ICE servers
     let ice_servers = client.get_ice_servers().await.unwrap_or_default();
@@ -360,13 +559,12 @@ async fn run_p2p(
     let (transport, evts) = SocketIoTransport::connect(ws, "p2p").await?;
     super::log::event("connected (socket)");
     let mut control = P2PControl::new(transport, evts);
-    control.join(session_id, "recipient")?;
+    control.join(session_id, "recipient", Some(&proof))?;
 
-    // 5. Wait for joined ack
-    control.events
-        .joined
-        .recv()
-        .await
+    // 5. Wait for joined ack (a terminal join error — locked, rate-limited —
+    //    ends the wait instead of hanging)
+    crate::answers::await_joined(&mut control.events)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("socket closed before joined"))?;
     super::log::event("joined (recipient)");
     super::log::step("Connected. Waiting for sender…");
@@ -384,36 +582,56 @@ async fn run_p2p(
     machine.handle(ConnEvent::Start);
     machine.handle(ConnEvent::SocketUp);
     machine.handle(ConnEvent::Joined { last_chunk_offset: 0, generation: 0 });
-    let chunk_size = crate::crypto::STREAM_CHUNK_SIZE;
 
-    // Preserved across reconnects so we resume instead of restarting. (Bug 024-B —
-    // mirrors run_local: these used to live inside the per-iteration async block and
-    // reset to empty on every reconnect, restarting the progress bar.)
+    // Preserved across reconnects so we resume instead of restarting. (Bug 024-B:
+    // declared inside the per-iteration async block they would reset to empty on
+    // every reconnect and restart the progress bar.)
     let mut plaintext_buf: Vec<u8> = Vec::new();
     let mut content_type = String::new();
     let mut file_meta: Option<serde_json::Value> = None;
     // Set when the sender's metadata frame declares a folder sync — the
     // single-payload loop then hands the live DataChannel to `receive_sync`.
     let mut sync_meta: Option<crate::crypto::StreamEncryptionMetadata> = None;
+    // The recipient's side of the key of the stream that is delivering the payload (task 166): the
+    // last metadata frame's, so the stream that delivers the End frame. The confirmation is sealed
+    // under it: the only decryptor this recipient is sure to hold for that stream.
+    let mut reply_sealer: Option<crate::crypto::ReplySealer> = None;
+
+    // A lock or rate limit that the transfer loop read and let pass (a running transfer is not
+    // stopped by one, task 185): the re-join must still stop on it, as it did when it was left in
+    // the queue.
+    let mut passed_terminal: Option<String> = None;
 
     // Helper: reconnect socket if dead, then emit join
     macro_rules! rejoin {
         () => {{
+            if let Some(code) = passed_terminal.take() {
+                bail!(crate::answers::failure_message(&code, "signaling error"));
+            }
+            // Stale signaling from the previous round (a recoverable code such as
+            // core's `negotiation_timeout`) must not be read as the answer to this
+            // re-join; a TERMINAL code in it (the session ended) stops the command.
+            crate::answers::fail_on_terminal(&mut control.events.error)?;
             if !control.is_alive() {
                 let ws = TungsteniteWs::connect(&ws_url).await?;
                 let (transport, evts) = SocketIoTransport::connect(ws, "p2p").await?;
                 control = P2PControl::new(transport, evts);
-                control.join(session_id, "recipient")?;
-                control.events.joined.recv().await
+                control.join(session_id, "recipient", Some(&proof))?;
+                crate::answers::await_joined(&mut control.events).await?
                     .ok_or_else(|| anyhow::anyhow!("socket closed before joined on reconnect"))?;
             } else {
-                control.join(session_id, "recipient")?;
+                control.join(session_id, "recipient", Some(&proof))?;
             }
             // Mark a fresh (re-)join so the machine's retry bookkeeping resets for the
             // next attempt (mirrors the sender; resets `retry_scheduled`).
             machine.handle(ConnEvent::Joined { last_chunk_offset: 0, generation: 0 });
         }};
     }
+
+    // Whether a channel has ever opened, and the failed rounds before that (task 215): the machine
+    // resets its own attempt at each re-join until then, so the number shown is kept here.
+    let mut connected_once = false;
+    let mut failed_rounds = 0u32;
 
     // Drive one failure through the machine: retry-with-backoff vs Stopped (manual
     // prompt) vs Expired. Caller `rejoin!`s and `continue`s afterward.
@@ -426,9 +644,14 @@ async fn run_p2p(
                 }
                 machine.handle(ConnEvent::ManualRetry);
             } else {
-                crate::retry::log_retry(
-                    machine.attempts(), crate::retry::DEFAULT.max_retries, $reason,
-                );
+                if connected_once {
+                    crate::retry::log_retry(
+                        machine.attempts(), crate::retry::DEFAULT.max_retries, $reason,
+                    );
+                } else {
+                    failed_rounds += 1;
+                    crate::retry::log_unconnected_retry(failed_rounds, "sender", $reason);
+                }
                 let delay_ms = crate::commands::p2p_stages::retry_delay_ms(&acts);
                 machine.handle(ConnEvent::RetryTimer);
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -443,7 +666,6 @@ async fn run_p2p(
     // failed". Gate on `connected_once` instead: the initial connect waits for
     // the first offer (no drain), and every later attempt (auto OR manual)
     // clears stale signals first. (Task 027 Bug B)
-    let mut connected_once = false;
     loop {
         // 6b. Wait for SDP offer from sender.
         if connected_once {
@@ -451,7 +673,13 @@ async fn run_p2p(
             while control.events.ice.try_recv().is_ok() {}
         }
 
-        let offer_result = super::p2p_stages::await_offer(&mut control.events, machine.attempts() == 0).await?;
+        let offer_result = super::p2p_stages::await_offer(
+            &mut control.events,
+            machine.attempts() == 0,
+            expiry_at.map(|at| super::p2p_stages::Expiry { at, met: connected_once }),
+        )
+        .await
+        .map_err(|e| super::p2p_stages::after_failed_rounds(e, failed_rounds > 0 && !connected_once))?;
 
         let offer = match offer_result {
             Some(o) => o,
@@ -467,9 +695,10 @@ async fn run_p2p(
 
         // 7. Create WebRTC receiver peer from offer, send answer back
         let mut receiver = if relay_only {
-            ReceiverPeer::from_offer_relay_only(offer, ice_servers.clone(), None).await?
+            ReceiverPeer::from_offer_relay_only(offer, ice_servers.clone(), None, SessionMode::Online)
+                .await?
         } else {
-            ReceiverPeer::from_offer(offer, ice_servers.clone(), None).await?
+            ReceiverPeer::from_offer(offer, ice_servers.clone(), None, SessionMode::Online).await?
         };
         control.answer(&receiver.answer_sdp_json())?;
 
@@ -477,6 +706,9 @@ async fn run_p2p(
         let channel_open = super::p2p_stages::await_receiver_channel(&mut receiver, &mut control.events).await?;
 
         if !channel_open {
+            // The round is given up: close this peer at once, or its loop keeps answering the
+            // sender's ICE checks and the sender sees a channel open on a connection we left.
+            receiver.abandon();
             machine_retry!(
                 "channel open failed…",
                 format!("WebRTC connection failed after {} retries.", crate::retry::DEFAULT.max_retries)
@@ -490,6 +722,12 @@ async fn run_p2p(
         // We've truly connected at least once → every subsequent attempt must
         // drain stale buffered offer/ice before awaiting a fresh one. (Task 027 Bug B)
         connected_once = true;
+
+        // Tell core data is flowing (task 153): once now, then at most one a
+        // second while chunks arrive. Without it core's state machine never
+        // leaves NEGOTIATING and sends `negotiation_timeout` 15 s in.
+        let mut progress = super::p2p_stages::RecipientProgress::new();
+        progress.opened(std::time::Instant::now(), &control);
 
         super::log::step("Transferring…");
 
@@ -525,17 +763,35 @@ async fn run_p2p(
         // poll it in the select, and restore it after the block.
         let (_pd_dummy_tx, pd_dummy_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
         let mut peer_disconnected = std::mem::replace(&mut control.events.peer_disconnected, pd_dummy_rx);
+        // The sender's candidates that arrive from here on are of no use (the channel is open):
+        // dropped as they come (task 172), by a drain at the top of every pass and by an arm of the
+        // select below that sits after the data arms. Moved out and restored like the above.
+        let (_ice_dummy_tx, ice_dummy_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        let mut late_ice = std::mem::replace(&mut control.events.ice, ice_dummy_rx);
+        let mut late_ice_open = true;
+        // Core's own word that the session is over (task 185): read in the loop below, like the
+        // above moved out of `control` and restored after the block. A recoverable code is dropped.
+        let (_err_dummy_tx, err_dummy_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut core_errors = std::mem::replace(&mut control.events.error, err_dummy_rx);
+        let mut core_errors_open = true;
 
         // Wait for metadata (first text frame from DC) + setup adapter. The
         // plaintext we've already committed (and content_type/file_meta) live in the
         // outer scope so they survive reconnects; on (re)connect we truncate to the
         // sender's resume point and decrypt forward from there. (Bug 024-B)
-        let transfer_result: Result<String> = async {
+        let transfer_result: Result<()> = async {
             let mut content_checksum_expected = String::new();
             let mut adapter_opt: Option<ReceiverAdapter<CtrlTransport<'_, _>, RealDecryptor>> = None;
             let mut total_plaintext_size: usize = 0;
+            // The engine's clock, in ms, and a ~1 s tick that feeds its stall detection: a
+            // `p2p:request` that was lost is asked again (task 163). The monotonic clock,
+            // so a test can pause it.
+            let began = tokio::time::Instant::now();
+            let now_ms = || began.elapsed().as_millis() as u64;
+            let mut stall_tick = tokio::time::interval(std::time::Duration::from_secs(1));
 
             loop {
+                super::p2p_stages::drop_late_candidates(&mut late_ice);
                 tokio::select! {
                     biased;
                     _ = peer_disconnected.recv() => {
@@ -545,6 +801,23 @@ async fn run_p2p(
                         super::log::step("Sender disconnected — reconnecting…");
                         return Err(anyhow::anyhow!("sender disconnected"));
                     }
+                    // Core says the session is over (task 185): the transfer ends here, with no retry.
+                    word = core_errors.recv(), if core_errors_open => match word {
+                        Some(code) if crate::answers::ends_a_live_transfer(&code) => {
+                            return Err(anyhow::Error::new(CoreEnded(crate::answers::failure_message(
+                                &code,
+                                "signaling error during transfer",
+                            ))));
+                        }
+                        Some(code) => {
+                            if crate::answers::classify_signal(&code) != crate::answers::Signal::Recoverable
+                                && passed_terminal.is_none()
+                            {
+                                passed_terminal = Some(code);
+                            }
+                        }
+                        None => core_errors_open = false,
+                    },
                     event = receiver.next_event() => {
                         match event {
                             Some(crate::webrtc::LoopEvent::Message(text)) => {
@@ -553,14 +826,6 @@ async fn run_p2p(
                                     Ok(v) => v,
                                     Err(_) => continue,
                                 };
-                                if v["type"].as_str() == Some("verify") {
-                                    // Verify frame from sender — check proof
-                                    let sender_proof = v["proof"].as_str().unwrap_or("");
-                                    if sender_proof != proof {
-                                        return Err(anyhow::anyhow!("Wrong password."));
-                                    }
-                                    continue;
-                                }
                                 if v["type"].as_str() != Some("metadata") {
                                     continue;
                                 }
@@ -568,9 +833,22 @@ async fn run_p2p(
                                 file_meta = if v["fileMetadata"].is_null() { None } else { Some(v["fileMetadata"].clone()) };
                                 content_checksum_expected = v["contentChecksum"].as_str().unwrap_or("").to_owned();
 
-                                let stream_meta: StreamEncryptionMetadata = serde_json::from_value(
-                                    v["streamEncryptionMetadata"].clone()
-                                ).map_err(|e| anyhow::anyhow!("invalid stream metadata: {e}"))?;
+                                // A folder sync's hello names only the four key fields (task 187); a
+                                // single payload's keeps the whole stream metadata.
+                                let stream_meta: StreamEncryptionMetadata = if content_type == SYNC_CONTENT_TYPE {
+                                    match super::sync_flow::read_sync_key_agreement(&v["streamEncryptionMetadata"]) {
+                                        Ok(meta) => meta,
+                                        Err(super::sync_flow::KeyFieldsRefusal::Older) => {
+                                            return Err(anyhow::Error::new(super::sync_flow::OtherVersion(super::sync_flow::OLDER_PEER)));
+                                        }
+                                        Err(super::sync_flow::KeyFieldsRefusal::Invalid(e)) => {
+                                            return Err(anyhow::anyhow!("invalid stream metadata: {e}"));
+                                        }
+                                    }
+                                } else {
+                                    serde_json::from_value(v["streamEncryptionMetadata"].clone())
+                                        .map_err(|e| anyhow::anyhow!("invalid stream metadata: {e}"))?
+                                };
 
                                 // Folder sync (task 058): the sender's declaration is
                                 // authoritative in every transport, so hand the live
@@ -579,50 +857,67 @@ async fn run_p2p(
                                     sync_meta = Some(stream_meta);
                                     return Err(anyhow::anyhow!(SYNC_HANDOVER));
                                 }
-                                if expect_sync {
-                                    super::display::warn(&format!(
-                                        "This /sync/ link points at a plain {content_type} transfer — following the sender."
-                                    ));
+                                if let Some(notice) = crate::get_route::plain_transfer_notice(expect_sync, &content_type) {
+                                    super::display::warn(&notice);
                                 }
 
                                 total_plaintext_size = stream_meta.total_plaintext_size as usize;
                                 let resume_from = v["resumeFromChunk"].as_u64().unwrap_or(0);
                                 super::log::event(&format!(
-                                    "metadata received ({content_type}, {}, resume from chunk {resume_from})",
+                                    "metadata received ({}, {}, resume from chunk {resume_from})",
+                                    escape_name(&content_type),
                                     super::format_size(total_plaintext_size),
                                 ));
 
-                                // Truncate any committed plaintext to the sender's resume
-                                // point (mirrors run_local / the web recipient's
-                                // `slice(0, resumeFrom)`), so a re-sent chunk isn't
-                                // double-counted on resume. (Bug 024-B)
-                                let keep = (resume_from as usize)
-                                    .saturating_mul(chunk_size)
-                                    .min(plaintext_buf.len());
-                                plaintext_buf.truncate(keep);
+                                // The recipient's own buffer is the truth (task 163, the web's
+                                // rule): behind the sender's resume point it is kept and the
+                                // engine below asks the sender once for the chunks in between;
+                                // equal, nothing is cut; ahead of it, it is cut back to the resume
+                                // point so a re-sent chunk is not counted twice. The engine and
+                                // the decryptor start where the buffer ends. (Bug 024-B)
+                                // The chunk size is the stream's own (a peer cannot make it 0).
+                                let start = crate::p2p::receiver_engine::hand_over(
+                                    &mut plaintext_buf,
+                                    resume_from,
+                                    stream_meta.chunk_size.max(1),
+                                );
 
-                                let mut decryptor = StreamDecryptor::from_metadata(&stream_meta, password)
+                                // Each chunk is decrypted at the index its frame carries, so the
+                                // decryptor needs no position of its own.
+                                let decryptor = StreamDecryptor::from_metadata(&stream_meta, password)
                                     .map_err(|e| anyhow::anyhow!("failed to init decryptor: {e}"))?;
-                                if resume_from > 0 {
-                                    decryptor.skip_to(resume_from);
+                                reply_sealer = Some(decryptor.reply_cipher());
+
+                                // Task 160: the name is in the first frame. A name this recipient
+                                // will not save is refused now, before a chunk is read, and the
+                                // sender is told, sealed, so it does not end with "Transfer
+                                // complete". Nothing is written. The reply is sealed with the key
+                                // the decryptor above already derived (one derivation, with the
+                                // iteration count the sender announced).
+                                if let Err(refusal) =
+                                    vet_payload(&content_type, file_meta.as_ref(), output_dir.unwrap_or("."), extract_opts)
+                                {
+                                    let sealed = crate::p2p::refusal::seal_for_sender(&mut decryptor.reply_cipher(), refusal.reason());
+                                    let _ = receiver.send_binary(sealed).await;
+                                    return Err(anyhow::Error::new(refusal));
                                 }
 
-                                let engine = ReceiverEngine::new(64, 250, 5000, resume_from);
+                                let engine = ReceiverEngine::new(64, 250, 5000, start);
                                 let transport = CtrlTransport { control: &control };
-                                adapter_opt = Some(ReceiverAdapter::new(engine, RealDecryptor(decryptor), transport));
+                                let mut adapter = ReceiverAdapter::new(engine, RealDecryptor(decryptor), transport);
+                                adapter.started(now_ms());
+                                adapter_opt = Some(adapter);
                             }
                             Some(crate::webrtc::LoopEvent::BinaryData(data)) => {
                                 // Binary chunk/end frame → feed to adapter
                                 if let Some(ref mut adapter) = adapter_opt {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis() as u64;
+                                    let now = now_ms();
                                     let outputs = adapter.on_frame(&data, now);
                                     for out in outputs {
                                         match out {
                                             AdapterOutput::Deliver { index, plaintext } => {
                                                 plaintext_buf.extend_from_slice(&plaintext);
+                                                progress.data(std::time::Instant::now(), &control);
                                                 // Real progress after a (re)connect → reset the retry budget. (B1)
                                                 if machine.attempts() > 0 { machine.handle(ConnEvent::TransferProgress); }
                                                 super::log::event(&format!(
@@ -633,17 +928,18 @@ async fn run_p2p(
                                                 ));
                                                 super::display::receive_progress(plaintext_buf.len(), total_plaintext_size);
                                             }
+                                            AdapterOutput::DecryptFailed { .. } => {
+                                                // The sender sealed under another password (core
+                                                // accepted a wrong one): no retry can help.
+                                                return Err(anyhow::anyhow!(super::local_tcp::wrong_password_error()));
+                                            }
                                             AdapterOutput::Complete => {
-                                                // Hash the fully assembled buffer (resume-safe;
-                                                // chunks may have been re-sent on reconnect, so an
-                                                // incremental hash would double-count). (Bug 024-B)
-                                                let computed = sha256_bytes(&plaintext_buf);
-                                                if !content_checksum_expected.is_empty() && computed != content_checksum_expected {
-                                                    return Err(anyhow::anyhow!(
-                                                        "Checksum mismatch: expected {content_checksum_expected}, got {computed}"
-                                                    ));
+                                                // The whole buffer is hashed, once, at the end.
+                                                if let Err(mismatch) = verify_checksum(&content_checksum_expected, &plaintext_buf) {
+                                                    super::log::event("checksum mismatch: the content does not hash to the first frame's checksum");
+                                                    return Err(anyhow::Error::new(mismatch));
                                                 }
-                                                return Ok(computed);
+                                                return Ok(());
                                             }
                                             _ => {}
                                         }
@@ -659,9 +955,25 @@ async fn run_p2p(
                             _ => {}
                         }
                     }
+                    _ = stall_tick.tick() => {
+                        // The control plane is alive (this loop runs): the engine measures a
+                        // stall from the last data, and acks a partial batch on its interval.
+                        for adapter in adapter_opt.iter_mut() {
+                            adapter.control_activity(now_ms());
+                            let _ = adapter.tick(now_ms());
+                        }
+                    }
+                    // A late candidate: dropped (see above). After every other arm, so it can
+                    // never keep one waiting.
+                    late = late_ice.recv(), if late_ice_open => {
+                        super::p2p_stages::late_candidate_arrived(late, &mut late_ice_open);
+                    }
                 }
             }
         }.await;
+        control.events.ice = late_ice;
+        // What core said that this loop did not read stays queued for the re-join's own check.
+        control.events.error = core_errors;
 
         // Restore the peer_disconnected receiver so it keeps routing across a reuse
         // (is_alive) rejoin on the same control. (task 022)
@@ -671,15 +983,21 @@ async fn run_p2p(
         // transfer, so the single-payload loop bailed out with SYNC_HANDOVER and
         // the sync receiver takes the live DataChannel from here.
         if let Some(meta) = sync_meta.take() {
-            if !expect_sync {
-                super::display::warn(
-                    "The sender is doing a folder sync (this link is not a /sync/ one) — following the sender.",
-                );
+            if let Some(notice) = crate::get_route::sync_transfer_notice(expect_sync) {
+                super::display::warn(notice);
             }
-            let result = receive_sync(&mut receiver, password, output_dir, &meta, extract_opts).await;
+            // (As above: core's error queue is the wire's to read while the sync runs.)
+            // The sync reads only the channel and core's errors: stop queueing candidates.
+            control.events.ignore_ice();
+            let (_sync_err_dummy_tx, sync_err_dummy_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let mut sync_errors = std::mem::replace(&mut control.events.error, sync_err_dummy_rx);
+            let mut on_data = || progress.data(std::time::Instant::now(), &control);
+            let result =
+                receive_sync(&mut receiver, &mut sync_errors, password, output_dir, &meta, extract_opts, &mut on_data).await;
+            control.events.error = sync_errors;
             // close_and_flush (awaited) so our final Done frame reaches the sender.
             receiver.close_and_flush().await;
-            let _ = control.complete("recipient", &sha256_hex("sync"));
+            let _ = control.complete(Role::Recipient);
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 control.events.deleted.recv(),
@@ -689,12 +1007,16 @@ async fn run_p2p(
         }
 
         match transfer_result {
-            Ok(checksum) => {
+            Ok(()) => {
                 super::log::blank();
                 super::display::status(&format!(
                     "Received & decrypted ({})",
                     super::format_size(plaintext_buf.len())
                 ));
+
+                // The checksum passed (the loop ends with `Ok` only after it): this digest is of
+                // exactly the content that was verified, and it is what the confirmation carries.
+                let digest = crate::crypto::sha256_raw(&plaintext_buf);
 
                 // 10. Output
                 if content_type == "file" {
@@ -704,7 +1026,26 @@ async fn run_p2p(
                             .unwrap_or("received_file");
                         let mime = fm["mimeType"].as_str().unwrap_or("");
                         let dir = output_dir.unwrap_or(".");
-                        save_received_file(&plaintext_buf, filename, mime, dir, extract_opts)?;
+                        // The save (and a folder's extraction, and its prune) can take long, and
+                        // the confirmation below waits for it: core ends a transferring session
+                        // after 60 s without a sign of life, so the recipient says `p2p:progress`
+                        // at its usual cadence while it works (task 166).
+                        let (content, filename, mime, dir) =
+                            (std::mem::take(&mut plaintext_buf), filename.to_owned(), mime.to_owned(), dir.to_owned());
+                        #[cfg(test)]
+                        let pause = SAVE_PAUSE.with(|p| p.get());
+                        super::p2p_stages::while_working(
+                            super::p2p_stages::PROGRESS_EVERY,
+                            move || {
+                                #[cfg(test)]
+                                if let Some(pause) = pause {
+                                    std::thread::sleep(pause);
+                                }
+                                save_received_file(&content, &filename, &mime, &dir, extract_opts)
+                            },
+                            |due| progress.data(due, &control),
+                        )
+                        .await?;
                     } else {
                         log(std::str::from_utf8(&plaintext_buf).unwrap_or("(binary data)"));
                     }
@@ -712,14 +1053,76 @@ async fn run_p2p(
                     log(std::str::from_utf8(&plaintext_buf).unwrap_or("(binary data)"));
                 }
 
-                // 11. Emit complete + wait for session deletion, then cleanup
+                // 11. The content is safe: confirm it to the sender, sealed under the key of the
+                //     stream that delivered the End frame (task 166), then tell core. No
+                //     confirmation on any failure above: each of them returned before this line.
+                // (A payload that was received had its stream announced: the sealer is there.)
+                let sealer = reply_sealer.as_mut().expect("a received payload had its stream announced");
+                // (If it cannot be sent the sender ends unconfirmed or retries; this side says why.)
+                say_if_the_confirmation_was_not_sent(receiver.send_binary(crate::p2p::reply::seal_confirmation(sealer, &digest)).await);
+                #[cfg(test)]
+                hold_seen::confirmed();
+                let _ = control.complete(Role::Recipient);
+
+                // 12. Keep the channel open until the sender closes it (its sign that the frame
+                //     arrived) or core says the session is deleted (the sender is done), for at most
+                //     CONFIRMED_HOLD, then close; and, if it was the channel that ended the hold, wait
+                //     the rest of that time for the deletion. The result above does not depend on it.
+                let until = tokio::time::Instant::now() + CONFIRMED_HOLD;
+                let deleted = super::p2p_stages::hold_until_the_sender_is_done(&mut receiver, &mut control.events.deleted, until).await;
+                #[cfg(test)]
+                hold_seen::closing();
                 receiver.close();
-                let _ = control.complete("recipient", &checksum);
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    control.events.deleted.recv(),
-                ).await;
+                if !deleted {
+                    let _ = tokio::time::timeout_at(until, control.events.deleted.recv()).await;
+                }
                 return Ok(());
+            }
+            Err(e) if e.downcast_ref::<NameRefusal>().is_some() => {
+                // The recipient refused the name (task 160): the sealed refusal is
+                // queued; flush it and give the sender, which ends on it and leaves,
+                // a moment to take it. No `complete`: this is not a success.
+                super::log::blank();
+                receiver.close_and_flush().await;
+                // Our event loop ends once it has flushed and closed. In production this wait
+                // is what puts the sealed refusal on the wire: the process exits as soon as
+                // this returns, and a refusal still queued in the event loop would die with it.
+                // In-process (the tests) the loop outlives the call, so no test can see the
+                // difference; it is kept for the real binary.
+                let _ = tokio::time::timeout(REFUSAL_FLUSH_WAIT, async {
+                    while receiver.next_event().await.is_some_and(|e| !matches!(e, crate::webrtc::LoopEvent::Done)) {}
+                })
+                .await;
+                return Err(e);
+            }
+            Err(e) if e.downcast_ref::<CoreEnded>().is_some() => {
+                // Core ended the session (task 185): there is nothing to retry or re-join. The
+                // payload so far was only in memory; nothing was written and no `complete` is
+                // sent. Leave and end with core's sentence.
+                super::log::blank();
+                receiver.close();
+                return Err(e);
+            }
+            Err(e) if e.downcast_ref::<super::sync_flow::OtherVersion>().is_some() => {
+                // The sender is another version of NullSeal (task 187): no retry can change that.
+                super::log::blank();
+                receiver.close();
+                return Err(e);
+            }
+            Err(e) if e.downcast_ref::<ChecksumMismatch>().is_some() => {
+                // Final (task 163): every sender already counts the transfer as done,
+                // so a retry could never succeed. Nothing was written; no `complete`
+                // (this is not a success); leave and end with the sentence.
+                super::log::blank();
+                receiver.close();
+                return Err(e);
+            }
+            Err(e) if e.to_string() == super::local_tcp::wrong_password_error() => {
+                // A chunk did not decrypt: the password is wrong, so retrying cannot
+                // help. End at once, with the sentence `--local` gives.
+                super::log::blank();
+                receiver.close();
+                return Err(e);
             }
             Err(e) => {
                 super::log::blank();
@@ -737,8 +1140,11 @@ async fn run_p2p(
 
 // ── Local mode (no server) ────────────────────────────────────────────────────
 
-/// Fully local receive — discovers sender via mDNS, connects to the embedded
-/// Socket.IO server via crate B, and runs the same flow as run_p2p (windowed-ACK v2).
+/// Fully local receive — discovers the sender via mDNS (or takes `-a`), joins
+/// its embedded Socket.IO relay and, once the sender announces its data port,
+/// receives over one plain TCP connection (task 128 for a single payload, task
+/// 062 for a folder sync). No WebRTC, no ICE, no UDP; everything about the
+/// content is sealed (see `local_tcp`).
 pub async fn run_local(
     password: impl Into<String>,
     output_dir: Option<String>,
@@ -750,8 +1156,6 @@ pub async fn run_local(
     if password.len() < MIN_PASSWORD_LEN {
         bail!("Password must be at least {MIN_PASSWORD_LEN} characters.");
     }
-
-    let proof = sha256_hex(&password);
 
     // 1. Resolve sender address (via mDNS or explicit)
     let addr = match ip {
@@ -766,19 +1170,23 @@ pub async fn run_local(
     let ws_url = format!("ws://{addr}/socket.io/?EIO=4&transport=websocket");
     let ws = TungsteniteWs::connect(&ws_url).await?;
     let (transport, evts) = SocketIoTransport::connect(ws, "p2p").await?;
-    let mut control = P2PControl::new(transport, evts);
 
-    // 3. Join as recipient
-    control.join("local", "recipient")?;
+    // 3. Join as recipient. The join carries the marker that names the TCP data
+    //    transport and its version — the sender refuses a join without it
+    //    (the accepted break of task 128).
+    super::local_tcp::join_as_recipient(&transport)?;
+    let mut control = P2PControl::new(transport, evts);
     control.events.joined.recv().await
         .ok_or_else(|| anyhow::anyhow!("socket closed before joined"))?;
     super::log::step("Connected. Waiting for sender…");
 
-    // 4. What kind of transfer is this? A folder sync announces a TCP data port
-    //    over signaling and never negotiates WebRTC (task 062); a single-payload
-    //    transfer opens with an SDP offer and takes the loop below. LAN mints no
-    //    URL, so the sender's declaration is the only mode signal here (spec §3a).
-    let pending_offer = match super::p2p_stages::await_local_start(&mut control.events).await? {
+    // 4. What kind of transfer is this? Both kinds announce a TCP data port over
+    //    signaling — a folder sync under `syncTcp`, a single payload under
+    //    `localTcp`. An SDP offer means a sender that negotiates WebRTC for a
+    //    single payload, which this build does not: stop with the update sentence.
+    //    LAN mints no URL, so the sender's declaration is the only mode signal here
+    //    (spec §3a).
+    match super::p2p_stages::await_local_start(&mut control.events).await? {
         super::p2p_stages::LocalStart::SyncOverTcp(announcement) => {
             let data_addr = super::sync_tcp::data_addr(&addr, &announcement)?;
             super::log::step(&format!("Opening the sync data connection to {data_addr} (TCP)…"));
@@ -788,7 +1196,7 @@ pub async fn run_local(
             let result = run_sync_receive(&mut wire, output_dir.as_deref(), extract_opts).await;
             wire.shutdown().await;
 
-            let _ = control.complete("recipient", &sha256_hex("sync"));
+            let _ = control.complete(Role::Recipient);
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 control.events.deleted.recv(),
@@ -796,305 +1204,77 @@ pub async fn run_local(
             .await;
             return result;
         }
-        super::p2p_stages::LocalStart::Offer(offer) => Some(offer),
-    };
+        super::p2p_stages::LocalStart::Offer => bail!(super::local_tcp::OLD_SENDER),
+        super::p2p_stages::LocalStart::SingleOverTcp(announcement) => {
+            let data_addr = super::local_tcp::data_addr(&addr, &announcement)?;
+            super::log::step(&format!("Opening the data connection to {data_addr} (TCP)…"));
+            super::log::step("Transferring…");
+            // Task 160: a name this recipient will not save is refused when the
+            // details arrive (the sender is told, sealed), not after the download.
+            let mut opts = super::local_tcp::ReceiveOptions::production();
+            let dir = output_dir.clone().unwrap_or_else(|| ".".to_owned());
+            opts.vet = Some(Box::new(move |meta: &super::local_tcp::Meta| {
+                vet_payload(&meta.content_type, meta.file_metadata.as_ref(), &dir, extract_opts)
+            }));
+            // The sealed `Done` means "saved" (task 166): it is not sent by the receive, which hands the
+            // connection back, but after the save below.
+            let (mut received, mut confirm) =
+                super::local_tcp::receive_unconfirmed(&data_addr, &password, &opts, &mut control.events.peer_disconnected).await?;
 
-    // `addr` is the SENDER's address. Our ICE host candidate must advertise
-    // *our* address, not theirs — see `webrtc::receiver_bind_ip` (loopback
-    // senders keep loopback so same-machine runs are unchanged).
-    let bind_ip: Option<std::net::IpAddr> = crate::webrtc::receiver_bind_ip(&addr);
-    let mut pending_offer = pending_offer;
-
-    // Shared receive types (sha256_bytes is already in module scope)
-    use crate::crypto::{StreamDecryptor, StreamEncryptionMetadata};
-    use crate::p2p::receiver_adapter::{AdapterOutput, ReceiverAdapter, ReceiverDecryptorT, ReceiverTransport};
-    use crate::p2p::receiver_engine::ReceiverEngine;
-
-    struct CtrlTransport<'a, T: nullseal_p2p_control::transport::ControlTransport> {
-        control: &'a P2PControl<T>,
-    }
-    impl<'a, T: nullseal_p2p_control::transport::ControlTransport> ReceiverTransport for CtrlTransport<'a, T> {
-        fn emit_ack(&mut self, through: u64) {
-            let _ = self.control.ack(through);
-        }
-        fn emit_request(&mut self, from: u64) {
-            let _ = self.control.request(from);
-        }
-    }
-
-    struct RealDecryptor(StreamDecryptor);
-    impl ReceiverDecryptorT for RealDecryptor {
-        fn decrypt_chunk_at(&mut self, ciphertext: &[u8], index: u64) -> anyhow::Result<Vec<u8>> {
-            self.0.decrypt_chunk_at(ciphertext, index)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    }
-
-    // 4. Reconnection driven by the shared `ConnectionMachine` (task 013). Local mode
-    //    has no manual prompt, so `Stopped` → bail. The receiver's resume comes from
-    //    the sender's metadata (`resumeFromChunk`) + the preserved plaintext buffer;
-    //    the machine is the retry-budget / backoff authority.
-    use crate::p2p::connection::{ConnEvent, ConnPhase, ConnectionMachine};
-    let mut machine = ConnectionMachine::new(
-        crate::retry::DEFAULT.max_retries,
-        crate::retry::DEFAULT.backoff_ms.to_vec(),
-        crate::retry::CHANNEL_TIMEOUT_SECS * 1000,
-    );
-    machine.handle(ConnEvent::Start);
-    machine.handle(ConnEvent::SocketUp);
-    machine.handle(ConnEvent::Joined { last_chunk_offset: 0, generation: 0 });
-    let chunk_size = crate::crypto::STREAM_CHUNK_SIZE;
-
-    // Preserved across reconnects so we resume instead of restarting.
-    let mut plaintext_buf: Vec<u8> = Vec::new();
-    let mut content_type = String::new();
-    let mut file_meta: Option<serde_json::Value> = None;
-
-    macro_rules! rejoin {
-        () => {{
-            super::p2p_stages::drain(&mut control.events.offer);
-            super::p2p_stages::drain(&mut control.events.ice);
-            super::p2p_stages::drain(&mut control.events.both_ready);
-            if !control.is_alive() {
-                let ws = TungsteniteWs::connect(&ws_url).await?;
-                let (transport, evts) = SocketIoTransport::connect(ws, "p2p").await?;
-                control = P2PControl::new(transport, evts);
-                control.join("local", "recipient")?;
-                control.events.joined.recv().await
-                    .ok_or_else(|| anyhow::anyhow!("socket closed before joined on reconnect"))?;
-            } else {
-                control.join("local", "recipient")?;
-            }
-            machine.handle(ConnEvent::Joined { last_chunk_offset: 0, generation: 0 });
-        }};
-    }
-
-    // Local has no manual-retry prompt: the machine's `Stopped` → bail directly.
-    macro_rules! machine_retry {
-        ($reason:expr, $bail:expr) => {{
-            let acts = machine.handle(ConnEvent::DcClosed);
-            if machine.phase() == ConnPhase::Stopped {
-                bail!($bail);
-            }
-            crate::retry::log_retry(
-                machine.attempts(), crate::retry::DEFAULT.max_retries, $reason,
-            );
-            let delay_ms = crate::commands::p2p_stages::retry_delay_ms(&acts);
-            machine.handle(ConnEvent::RetryTimer);
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        }};
-    }
-
-    let checksum = loop {
-        // 5. Wait for the sender's offer. The first attempt already has it — the
-        //    mode probe above consumed it. (Stale offer/ice are drained inside
-        //    rejoin! BEFORE re-joining, so a fresh offer relayed right after
-        //    both-ready over loopback isn't accidentally discarded here.)
-        let next_offer = match pending_offer.take() {
-            Some(o) => Some(o),
-            None => super::p2p_stages::await_offer(&mut control.events, machine.attempts() == 0).await?,
-        };
-        let offer = match next_offer {
-            Some(o) => o,
-            None => {
-                machine_retry!(
-                    "no offer received…",
-                    format!("Sender did not reconnect after {} retries.", crate::retry::DEFAULT.max_retries)
-                );
-                rejoin!();
-                continue;
-            }
-        };
-
-        // 6. Build receiver from offer, answer, await DataChannel.
-        let sdp_val = &offer["sdp"];
-        let offer_val = serde_json::json!({"type": "offer", "sdp": sdp_val});
-        let mut receiver = ReceiverPeer::from_offer(offer_val, vec![], bind_ip).await?;
-        control.answer(&receiver.answer_sdp_json())?;
-
-        let channel_open = super::p2p_stages::await_receiver_channel(&mut receiver, &mut control.events).await?;
-        if !channel_open {
-            machine_retry!(
-                "channel open failed…",
-                format!("DataChannel open failed after {} retries.", crate::retry::DEFAULT.max_retries)
-            );
-            rejoin!();
-            continue;
-        }
-        machine.handle(ConnEvent::DcOpen);
-        super::log::step("Transferring…");
-
-        // Surface a peer-disconnect during transfer (task 022) — see run_p2p.
-        let (_pd_dummy_tx, pd_dummy_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-        let mut peer_disconnected = std::mem::replace(&mut control.events.peer_disconnected, pd_dummy_rx);
-
-        // 7. Receive v2 binary transfer with windowed-ACK control plane. The
-        //    plaintext we've already committed is kept; on (re)connect we truncate
-        //    to the sender's resume point and decrypt forward from there.
-        let transfer_result: Result<String> = async {
-            let mut content_checksum_expected = String::new();
-            let mut adapter_opt: Option<ReceiverAdapter<CtrlTransport<'_, _>, RealDecryptor>> = None;
-            let mut total_plaintext_size: usize = 0;
-
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    _ = peer_disconnected.recv() => {
-                        // Default-level so the user sees the cause (the retry line's
-                        // technical reason is verbose-only since task 030). Mirrors the
-                        // sender-side "Receiver disconnected" (task 032). (task 035)
-                        super::log::step("Sender disconnected — reconnecting…");
-                        return Err(anyhow::anyhow!("sender disconnected"));
-                    }
-                    ev = receiver.next_event() => ev,
-                };
-                match event {
-                    Some(crate::webrtc::LoopEvent::Message(text)) => {
-                        let v: serde_json::Value = match serde_json::from_str(&text) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        if v["type"].as_str() == Some("verify") {
-                            let sender_proof = v["proof"].as_str().unwrap_or("");
-                            if sender_proof != proof {
-                                return Err(anyhow::anyhow!("Wrong password."));
-                            }
-                            continue;
-                        }
-                        if v["type"].as_str() != Some("metadata") {
-                            continue;
-                        }
-                        content_type = v["contentType"].as_str().unwrap_or("text").to_owned();
-                        file_meta = if v["fileMetadata"].is_null() { None } else { Some(v["fileMetadata"].clone()) };
-                        content_checksum_expected = v["contentChecksum"].as_str().unwrap_or("").to_owned();
-
-                        let stream_meta: StreamEncryptionMetadata = serde_json::from_value(
-                            v["streamEncryptionMetadata"].clone()
-                        ).map_err(|e| anyhow::anyhow!("invalid stream metadata: {e}"))?;
-
-                        // A LAN folder sync never reaches this loop: it is announced
-                        // over signaling and carried on TCP (task 062), handled
-                        // before the WebRTC negotiation above.
-                        total_plaintext_size = stream_meta.total_plaintext_size as usize;
-                        let resume_from = v["resumeFromChunk"].as_u64().unwrap_or(0);
-                        super::log::event(&format!(
-                            "metadata received ({content_type}, {}, resume from chunk {resume_from})",
-                            super::format_size(total_plaintext_size),
-                        ));
-
-                        // Truncate any committed plaintext to the sender's resume point
-                        // (mirrors the web recipient's `slice(0, resumeFrom)`), so a
-                        // re-sent chunk isn't double-counted.
-                        let keep = (resume_from as usize)
-                            .saturating_mul(chunk_size)
-                            .min(plaintext_buf.len());
-                        plaintext_buf.truncate(keep);
-
-                        let mut decryptor = StreamDecryptor::from_metadata(&stream_meta, &password)
-                            .map_err(|e| anyhow::anyhow!("failed to init decryptor: {e}"))?;
-                        if resume_from > 0 {
-                            decryptor.skip_to(resume_from);
-                        }
-
-                        let engine = ReceiverEngine::new(64, 250, 5000, resume_from);
-                        let transport = CtrlTransport { control: &control };
-                        adapter_opt = Some(ReceiverAdapter::new(engine, RealDecryptor(decryptor), transport));
-                    }
-                    Some(crate::webrtc::LoopEvent::BinaryData(data)) => {
-                        if let Some(ref mut adapter) = adapter_opt {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            let outputs = adapter.on_frame(&data, now);
-                            for out in outputs {
-                                match out {
-                                    AdapterOutput::Deliver { index, plaintext } => {
-                                        plaintext_buf.extend_from_slice(&plaintext);
-                                        // Real progress after a (re)connect → reset the retry budget. (B1)
-                                        if machine.attempts() > 0 { machine.handle(ConnEvent::TransferProgress); }
-                                        super::log::event(&format!(
-                                            "received chunk {index} ({}) — {} / {}",
-                                            super::format_size(plaintext.len()),
-                                            super::format_size(plaintext_buf.len()),
-                                            super::format_size(total_plaintext_size),
-                                        ));
-                                        super::display::receive_progress(plaintext_buf.len(), total_plaintext_size);
-                                    }
-                                    AdapterOutput::Complete => {
-                                        // Hash the fully assembled buffer (resume-safe;
-                                        // chunks may have been re-sent on reconnect).
-                                        let computed = sha256_bytes(&plaintext_buf);
-                                        if !content_checksum_expected.is_empty() && computed != content_checksum_expected {
-                                            return Err(anyhow::anyhow!(
-                                                "Checksum mismatch: expected {content_checksum_expected}, got {computed}"
-                                            ));
-                                        }
-                                        return Ok(computed);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    Some(crate::webrtc::LoopEvent::Error(e)) => {
-                        return Err(anyhow::anyhow!("WebRTC error: {e}"));
-                    }
-                    Some(crate::webrtc::LoopEvent::Done) | None => {
-                        return Err(anyhow::anyhow!("DataChannel closed before transfer complete"));
-                    }
-                    _ => {}
+            // Output the assembled plaintext.
+            super::log::blank();
+            super::display::status(&format!(
+                "Received & decrypted ({})",
+                super::format_size(received.bytes.len())
+            ));
+            // A file is saved on a blocking thread while the sender, which waits for `Done` under its
+            // idle limit, hears a sealed keepalive from time to time; text is printed. A failed save
+            // returns here, before `Done`: the sender ends unconfirmed, never complete.
+            let saved = match (received.content_type == "file", received.file_metadata.clone()) {
+                (true, Some(fm)) => {
+                    let name = fm["filename"].as_str().unwrap_or("received_file").to_owned();
+                    let mime = fm["mimeType"].as_str().unwrap_or("").to_owned();
+                    let dir = output_dir.as_deref().unwrap_or(".").to_owned();
+                    let bytes = std::mem::take(&mut received.bytes);
+                    confirm.while_working(move || save_received_file(&bytes, &name, &mime, &dir, extract_opts)).await
                 }
-            }
-        }.await;
+                _ => output_received(&received, output_dir.as_deref(), extract_opts, log),
+            };
+            saved?;
+            confirm.done().await;
 
-        // Restore the peer_disconnected receiver (see run_p2p). (task 022)
-        control.events.peer_disconnected = peer_disconnected;
-
-        match transfer_result {
-            Ok(checksum) => {
-                receiver.close();
-                break checksum;
-            }
-            Err(e) => {
-                super::log::blank();
-                receiver.close();
-                machine_retry!(
-                    &format!("transfer interrupted: {e}"),
-                    format!("Transfer failed after {} retries: {e}", crate::retry::DEFAULT.max_retries)
-                );
-                rejoin!();
-                continue;
-            }
+            // Emit complete + wait for the sender to finish (deleted), then cleanup.
+            // (011 clean-completion handshake — keeps the sender exiting 0.)
+            let _ = control.complete(Role::Recipient);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                control.events.deleted.recv(),
+            )
+            .await;
+            Ok(())
         }
-    };
+    }
+}
 
-    // 8. Output the assembled plaintext.
-    super::log::blank();
-    super::display::status(&format!(
-        "Received & decrypted ({})",
-        super::format_size(plaintext_buf.len())
-    ));
-    if content_type == "file" {
-        if let Some(fm) = &file_meta {
+/// Write or print what a local transfer delivered, as the other receive paths do.
+fn output_received(
+    received: &super::local_tcp::Received,
+    output_dir: Option<&str>,
+    extract_opts: ExtractOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let text = || std::str::from_utf8(&received.bytes).unwrap_or("(binary data)");
+    if received.content_type == "file" {
+        if let Some(fm) = &received.file_metadata {
             let filename = fm["filename"].as_str().unwrap_or("received_file");
             let mime = fm["mimeType"].as_str().unwrap_or("");
-            let dir = output_dir.as_deref().unwrap_or(".");
-            save_received_file(&plaintext_buf, filename, mime, dir, extract_opts)?;
-        } else {
-            log(std::str::from_utf8(&plaintext_buf).unwrap_or("(binary data)"));
+            let dir = output_dir.unwrap_or(".");
+            // (The result as it is: the error arm of a `?` here would be one no test reaches, since
+            // `--local` saves a file through `Confirm::while_working` and only text comes here.)
+            return save_received_file(&received.bytes, filename, mime, dir, extract_opts);
         }
-    } else {
-        log(std::str::from_utf8(&plaintext_buf).unwrap_or("(binary data)"));
     }
-
-    // 9. Emit complete + wait for the sender to finish (deleted), then cleanup.
-    //    (011 clean-completion handshake — keeps the sender exiting 0.)
-    let _ = control.complete("recipient", &checksum);
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        control.events.deleted.recv(),
-    ).await;
+    log(text());
     Ok(())
 }
 
@@ -1102,7 +1282,7 @@ pub async fn run_local(
 mod tests {
     use super::*;
     use std::path::Path;
-    use crate::crypto::{encrypt_bytes, generate_challenge, sha256_bytes};
+    use crate::crypto::encrypt_bytes;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1110,6 +1290,31 @@ mod tests {
         let server = MockServer::start().await;
         let url = server.uri();
         (server, url)
+    }
+
+    /// Most tests give the password with `-p`: this
+    /// wrapper keeps their call shape. A prompt there would answer with an empty
+    /// password, which the length check refuses.
+    async fn run(
+        url_or_id: impl Into<String>,
+        password: &str,
+        output_dir: Option<String>,
+        server: Option<String>,
+        relay_only: bool,
+        extract_opts: ExtractOpts,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        super::run(
+            url_or_id,
+            Some(password.to_owned()),
+            &mut String::new,
+            output_dir,
+            server,
+            relay_only,
+            extract_opts,
+            log,
+        )
+        .await
     }
 
     // ── parse_share_url ──────────────────────────────────────────────────────
@@ -1194,103 +1399,144 @@ mod tests {
         assert!(!off.replace_delete && !off.confirm_all);
     }
 
+    // ── what a local transfer delivered (task 128) ───────────────────────────
+
+    fn received(bytes: &[u8], content_type: &str, file_metadata: Option<serde_json::Value>) -> super::super::local_tcp::Received {
+        super::super::local_tcp::Received {
+            bytes: bytes.to_vec(),
+            content_type: content_type.into(),
+            file_metadata,
+        }
+    }
+
+    #[test]
+    fn a_local_text_result_is_printed_and_binary_text_says_so() {
+        let mut printed = Vec::new();
+        let mut log = |s: &str| printed.push(s.to_owned());
+        output_received(&received(b"hello", "text", None), None, ExtractOpts::default(), &mut log).unwrap();
+        output_received(&received(&[0xff, 0xfe], "text", None), None, ExtractOpts::default(), &mut log).unwrap();
+        assert_eq!(printed, ["hello", "(binary data)"]);
+    }
+
+    #[test]
+    fn a_local_file_is_saved_under_its_own_name_in_the_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let details = serde_json::json!({"filename": "note.txt", "mimeType": "text/plain"});
+        let mut log = |_: &str| panic!("a saved file prints nothing as a result");
+        output_received(&received(b"file body", "file", Some(details)), dir.path().to_str(), ExtractOpts::default(), &mut log).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("note.txt")).unwrap(), b"file body");
+    }
+
+    #[test]
+    fn a_local_file_without_details_falls_back_to_printing_its_text() {
+        let mut printed = Vec::new();
+        let mut log = |s: &str| printed.push(s.to_owned());
+        output_received(&received(b"just text", "file", None), None, ExtractOpts::default(), &mut log).unwrap();
+        assert_eq!(printed, ["just text"]);
+    }
+
+    #[tokio::test]
+    async fn a_local_receive_needs_a_password_of_the_minimum_length() {
+        let err = run_local("ab", None, Some("127.0.0.1:1".into()), ExtractOpts::default(), &mut |_: &str| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Password must be at least"), "{err}");
+    }
+
     // ── server get ───────────────────────────────────────────────────────────
 
-    /// Helper: mount both metadata and payload mocks for a text share.
-    async fn mount_text_share(server: &MockServer, share_id: &str, plaintext: &[u8], password: &str) {
-        let r = encrypt_bytes(plaintext, password);
-        let challenge = generate_challenge(password);
-        let verify_id = "v".repeat(32);
-        let checksum = sha256_bytes(plaintext);
+    /// An upload share on a fake core: `access` with proof parameters made from
+    /// `password`, and `open` answering the right proof with the content sealed
+    /// under `password` and any other proof with a 401 `wrong_password`. `file`
+    /// is the file name and MIME type of a file share.
+    async fn mount_share(
+        server: &MockServer,
+        share_id: &str,
+        content: &[u8],
+        password: &str,
+        file: Option<(&str, &str)>,
+    ) {
+        // An honest sender: it seals what it reports (task 165).
+        let content_type = if file.is_some() { "file" } else { "text" };
+        let plaintext = crate::envelope::build(&crate::envelope::Kind::of_upload(content_type, file), share_id, content).unwrap();
+        mount_share_sealing(server, share_id, &plaintext, content.len(), password, content_type, file).await;
+    }
 
+    /// An upload share whose sealed plaintext is exactly `plaintext` and whose clear
+    /// answer is `content_type` and `file` (the two may differ: a dishonest server).
+    async fn mount_share_sealing(
+        server: &MockServer,
+        share_id: &str,
+        plaintext: &[u8],
+        clear_size: usize,
+        password: &str,
+        content_type: &str,
+        file: Option<(&str, &str)>,
+    ) {
+        let proof = crate::share_proof::create_share_proof(password);
+        let sealed = encrypt_bytes(plaintext, password);
         Mock::given(method("GET"))
-            .and(path(format!("/shares/{share_id}/metadata")))
+            .and(path(format!("/shares/{share_id}/access")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "shareId": share_id,
-                "contentType": "text",
-                "oneTimeRead": false,
-                "encryptedChallenge": challenge.encrypted_challenge,
-                "challengeMetadata": {
-                    "salt": challenge.challenge_metadata.salt,
-                    "iv": challenge.challenge_metadata.iv,
-                    "iterations": challenge.challenge_metadata.iterations
-                },
-                "verifyId": verify_id,
-                "contentChecksum": checksum
+                "proofMetadata": serde_json::to_value(&proof.proof_metadata).unwrap(),
+                "expiresAt": null,
+                "oneTimeRead": false
             })))
             .mount(server)
             .await;
-
+        let mut opened = serde_json::json!({
+            "contentType": content_type,
+            "encryptedPayload": sealed.encrypted_payload,
+            "encryptionMetadata": {
+                "algorithm": sealed.encryption_metadata.algorithm,
+                "kdf": sealed.encryption_metadata.kdf,
+                "iterations": sealed.encryption_metadata.iterations,
+                "salt": sealed.encryption_metadata.salt,
+                "iv": sealed.encryption_metadata.iv
+            },
+            "oneTimeRead": false
+        });
+        if let Some((filename, mime)) = file {
+            opened["fileMetadata"] =
+                serde_json::json!({ "filename": filename, "mimeType": mime, "size": clear_size, "extension": ".zip" });
+        }
         Mock::given(method("POST"))
-            .and(path(format!("/shares/{share_id}/payload")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "contentType": "text",
-                "encryptedPayload": r.encrypted_payload,
-                "encryptionMetadata": {
-                    "algorithm": r.encryption_metadata.algorithm,
-                    "kdf": r.encryption_metadata.kdf,
-                    "iterations": r.encryption_metadata.iterations,
-                    "salt": r.encryption_metadata.salt,
-                    "iv": r.encryption_metadata.iv
-                },
-                "fileMetadata": null,
-                "contentChecksum": checksum
-            })))
+            .and(path(format!("/shares/{share_id}/open")))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({ "proof": proof.password_proof })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(opened))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/shares/{share_id}/open")))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({ "code": "wrong_password" })))
             .mount(server)
             .await;
     }
 
-    /// Helper: mount both metadata and payload mocks for a file share.
+    /// A text share.
+    async fn mount_text_share(server: &MockServer, share_id: &str, plaintext: &[u8], password: &str) {
+        mount_share(server, share_id, plaintext, password, None).await;
+    }
+
+    /// A file share of a plain file (a user-sent `.zip` included).
     async fn mount_file_share(server: &MockServer, share_id: &str, content: &[u8], password: &str, filename: &str) {
-        let r = encrypt_bytes(content, password);
-        let challenge = generate_challenge(password);
-        let verify_id = "v".repeat(32);
-        let checksum = sha256_bytes(content);
+        mount_share(server, share_id, content, password, Some((filename, "application/octet-stream"))).await;
+    }
 
-        Mock::given(method("GET"))
-            .and(path(format!("/shares/{share_id}/metadata")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "shareId": share_id,
-                "contentType": "file",
-                "oneTimeRead": false,
-                "encryptedChallenge": challenge.encrypted_challenge,
-                "challengeMetadata": {
-                    "salt": challenge.challenge_metadata.salt,
-                    "iv": challenge.challenge_metadata.iv,
-                    "iterations": challenge.challenge_metadata.iterations
-                },
-                "verifyId": verify_id,
-                "contentChecksum": checksum
-            })))
-            .mount(server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path(format!("/shares/{share_id}/payload")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "contentType": "file",
-                "encryptedPayload": r.encrypted_payload,
-                "encryptionMetadata": {
-                    "algorithm": r.encryption_metadata.algorithm,
-                    "kdf": r.encryption_metadata.kdf,
-                    "iterations": r.encryption_metadata.iterations,
-                    "salt": r.encryption_metadata.salt,
-                    "iv": r.encryption_metadata.iv
-                },
-                "fileMetadata": { "filename": filename, "mimeType": "application/octet-stream", "size": content.len(), "extension": ".zip" },
-                "contentChecksum": checksum
-            })))
-            .mount(server)
-            .await;
+    /// A file share carrying the folder-share marker MIME, so the recipient
+    /// auto-extracts.
+    async fn mount_folder_share(server: &MockServer, share_id: &str, content: &[u8], password: &str, filename: &str) {
+        mount_share(server, share_id, content, password, Some((filename, crate::archive::FOLDER_MIME))).await;
     }
 
     #[tokio::test]
     async fn decrypts_and_logs_text() {
         let (server, url) = mock_server().await;
-        mount_text_share(&server, "abc123", b"top secret", "mypassword").await;
+        mount_text_share(&server, "abc12345", b"top secret", "mypassword").await;
 
         let mut logged = String::new();
-        run("https://example.com/s/abc123", "mypassword", None, Some(url), false, ExtractOpts::default(), &mut |s| {
+        run("https://example.com/s/abc12345", "mypassword", None, Some(url), false, ExtractOpts::default(), &mut |s| {
             logged = s.to_owned()
         })
         .await
@@ -1302,10 +1548,10 @@ mod tests {
     #[tokio::test]
     async fn wrong_password_errors() {
         let (server, url) = mock_server().await;
-        // Encrypt challenge with "correctpass" — client will try "wrongpass" and fail locally
-        mount_text_share(&server, "abc", b"secret", "correctpass").await;
+        // Sealed under "correctpass": the proof of "wrongpass" is answered 401
+        mount_text_share(&server, "abc12345", b"secret", "correctpass").await;
 
-        let err = run("https://example.com/s/abc", "wrongpass", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
+        let err = run("https://example.com/s/abc12345", "wrongpass", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -1322,10 +1568,10 @@ mod tests {
         let content = b"\x00\x01\x02\x03";
 
         let (server, url) = mock_server().await;
-        mount_file_share(&server, "fid", content, password, "data.zip").await;
+        mount_file_share(&server, "f1d12345", content, password, "data.zip").await;
 
         let dir = tmp.path().to_str().unwrap().to_owned();
-        run("https://example.com/s/fid", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("https://example.com/s/f1d12345", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1341,10 +1587,10 @@ mod tests {
         let password = "filepass";
         let content = b"\x01";
         let (server, url) = mock_server().await;
-        mount_file_share(&server, "dup", content, password, "data.zip").await;
+        mount_file_share(&server, "d4p12345", content, password, "data.zip").await;
 
         let dir = tmp.path().to_str().unwrap().to_owned();
-        run("https://example.com/s/dup", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("https://example.com/s/d4p12345", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1357,51 +1603,6 @@ mod tests {
     }
 
     // ── folder shares (task 051) ─────────────────────────────────────────
-
-    /// Like `mount_file_share`, but the fileMetadata carries the folder-share
-    /// marker MIME so the recipient auto-extracts.
-    async fn mount_folder_share(server: &MockServer, share_id: &str, content: &[u8], password: &str, filename: &str) {
-        let r = encrypt_bytes(content, password);
-        let challenge = generate_challenge(password);
-        let verify_id = "v".repeat(32);
-        let checksum = sha256_bytes(content);
-
-        Mock::given(method("GET"))
-            .and(path(format!("/shares/{share_id}/metadata")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "shareId": share_id,
-                "contentType": "file",
-                "oneTimeRead": false,
-                "encryptedChallenge": challenge.encrypted_challenge,
-                "challengeMetadata": {
-                    "salt": challenge.challenge_metadata.salt,
-                    "iv": challenge.challenge_metadata.iv,
-                    "iterations": challenge.challenge_metadata.iterations
-                },
-                "verifyId": verify_id,
-                "contentChecksum": checksum
-            })))
-            .mount(server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path(format!("/shares/{share_id}/payload")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "contentType": "file",
-                "encryptedPayload": r.encrypted_payload,
-                "encryptionMetadata": {
-                    "algorithm": r.encryption_metadata.algorithm,
-                    "kdf": r.encryption_metadata.kdf,
-                    "iterations": r.encryption_metadata.iterations,
-                    "salt": r.encryption_metadata.salt,
-                    "iv": r.encryption_metadata.iv
-                },
-                "fileMetadata": { "filename": filename, "mimeType": crate::archive::FOLDER_MIME, "size": content.len(), "extension": ".zip" },
-                "contentChecksum": checksum
-            })))
-            .mount(server)
-            .await;
-    }
 
     /// Pack a small fixture tree ("proj": readme.txt + src/main.txt) and return
     /// the zip bytes, exactly as the sender CLI would produce them.
@@ -1424,10 +1625,10 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
 
         let (server, url) = mock_server().await;
-        mount_folder_share(&server, "fs1", &zip_bytes, "folderpass", "proj.zip").await;
+        mount_folder_share(&server, "fs100000", &zip_bytes, "folderpass", "proj.zip").await;
 
         let dir = out.path().to_str().unwrap().to_owned();
-        run("https://example.com/s/fs1", "folderpass", Some(dir), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("https://example.com/s/fs100000", "folderpass", Some(dir), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1445,10 +1646,10 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
 
         let (server, url) = mock_server().await;
-        mount_file_share(&server, "pz1", &zip_bytes, "zippass", "proj.zip").await;
+        mount_file_share(&server, "pz100000", &zip_bytes, "zippass", "proj.zip").await;
 
         let dir = out.path().to_str().unwrap().to_owned();
-        run("https://example.com/s/pz1", "zippass", Some(dir), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("https://example.com/s/pz100000", "zippass", Some(dir), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1463,11 +1664,11 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
 
         let (server, url) = mock_server().await;
-        mount_folder_share(&server, "fs2", &zip_bytes, "folderpass", "proj.zip").await;
+        mount_folder_share(&server, "fs200000", &zip_bytes, "folderpass", "proj.zip").await;
 
         let dir = out.path().to_str().unwrap().to_owned();
         let opts = ExtractOpts { no_extract: true, ..Default::default() };
-        run("https://example.com/s/fs2", "folderpass", Some(dir), Some(url), false, opts, &mut |_| {})
+        run("https://example.com/s/fs200000", "folderpass", Some(dir), Some(url), false, opts, &mut |_| {})
             .await
             .unwrap();
 
@@ -1487,10 +1688,10 @@ mod tests {
         std::fs::write(out.path().join("proj/mine.txt"), b"mine").unwrap();
 
         let (server, url) = mock_server().await;
-        mount_folder_share(&server, "fs3", &zip_bytes, "folderpass", "proj.zip").await;
+        mount_folder_share(&server, "fs300000", &zip_bytes, "folderpass", "proj.zip").await;
 
         let dir = out.path().to_str().unwrap().to_owned();
-        run("https://example.com/s/fs3", "folderpass", Some(dir), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("https://example.com/s/fs300000", "folderpass", Some(dir), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1513,11 +1714,11 @@ mod tests {
         std::fs::write(out.path().join("proj/old/deep.txt"), b"gone too").unwrap();
 
         let (server, url) = mock_server().await;
-        mount_folder_share(&server, "fs4", &zip_bytes, "folderpass", "proj.zip").await;
+        mount_folder_share(&server, "fs400000", &zip_bytes, "folderpass", "proj.zip").await;
 
         let dir = out.path().to_str().unwrap().to_owned();
         let opts = ExtractOpts { no_extract: false, replace_delete: true, yes: false };
-        run("https://example.com/s/fs4", "folderpass", Some(dir), Some(url), false, opts, &mut |_| {})
+        run("https://example.com/s/fs400000", "folderpass", Some(dir), Some(url), false, opts, &mut |_| {})
             .await
             .unwrap();
 
@@ -1529,6 +1730,582 @@ mod tests {
         assert!(!out.path().join("proj/old/deep.txt").exists());
     }
 
+    // ── received names (task 144) ────────────────────────────────────────
+    //
+    // `arena/` holds `out/` (the `-o` folder, empty) beside a sentinel file and a
+    // sentinel folder. A received name that escapes `-o` lands, extracts or
+    // prunes among those, so each refused case asserts all of them are intact.
+
+    struct Arena {
+        root: tempfile::TempDir,
+        out: PathBuf,
+    }
+
+    fn arena() -> Arena {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(root.path().join("sentinel.txt"), b"keep me").unwrap();
+        std::fs::create_dir(root.path().join("sentinel_dir")).unwrap();
+        std::fs::write(root.path().join("sentinel_dir/inner.txt"), b"keep me too").unwrap();
+        Arena { root, out }
+    }
+
+    impl Arena {
+        fn dir(&self) -> &str {
+            self.out.to_str().unwrap()
+        }
+
+        /// Everything under the arena, as sorted relative paths with sizes.
+        fn listing(&self) -> Vec<String> {
+            fn walk(dir: &Path, base: &Path, into: &mut Vec<String>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let rel = path.strip_prefix(base).unwrap().display().to_string();
+                    if path.is_dir() {
+                        into.push(format!("{rel}/"));
+                        walk(&path, base, into);
+                    } else {
+                        into.push(format!("{rel} ({} bytes)", std::fs::metadata(&path).unwrap().len()));
+                    }
+                }
+            }
+            let mut all = Vec::new();
+            walk(self.root.path(), self.root.path(), &mut all);
+            all.sort();
+            all
+        }
+    }
+
+    /// What the arena holds before any save: `-o` empty, the sentinels beside it.
+    fn pristine() -> Vec<String> {
+        vec![
+            "out/".to_owned(),
+            "sentinel.txt (7 bytes)".to_owned(),
+            "sentinel_dir/".to_owned(),
+            "sentinel_dir/inner.txt (11 bytes)".to_owned(),
+        ]
+    }
+
+    fn refused(name: &str, mime: &str, opts: ExtractOpts, body: &[u8]) -> (Arena, String) {
+        let a = arena();
+        let err = save_received_file(body, name, mime, a.dir(), opts).unwrap_err().to_string();
+        (a, err)
+    }
+
+    #[test]
+    fn a_name_that_climbs_out_of_the_output_dir_is_refused_and_nothing_is_written() {
+        let (a, err) = refused("../escape.txt", "text/plain", ExtractOpts::default(), b"x");
+        assert!(err.starts_with("Refused the received file name \"../escape.txt\""), "{err}");
+        assert!(err.contains("\"..\" traversal") && err.ends_with("Nothing was written."), "{err}");
+        assert_eq!(a.listing(), pristine(), "nothing may appear in or beside -o");
+    }
+
+    #[test]
+    fn an_absolute_name_is_refused_and_the_target_is_never_created() {
+        let outside = tempfile::tempdir().unwrap();
+        let name = format!("{}/target.txt", outside.path().display());
+        let (a, err) = refused(&name, "text/plain", ExtractOpts::default(), b"x");
+        assert!(err.contains("absolute path"), "{err}");
+        assert!(!outside.path().join("target.txt").exists(), "an absolute name must not be honoured");
+        assert_eq!(a.listing(), pristine());
+    }
+
+    #[test]
+    fn a_name_with_a_separator_is_refused_not_trimmed_to_its_last_component() {
+        let (a, err) = refused("a/b.txt", "text/plain", ExtractOpts::default(), b"x");
+        assert!(err.contains("path separator"), "{err}");
+        assert_eq!(a.listing(), pristine(), "refused, never saved as out/b.txt");
+    }
+
+    #[test]
+    fn a_backslash_name_is_refused() {
+        let (a, err) = refused("a\\b.txt", "text/plain", ExtractOpts::default(), b"x");
+        assert!(err.contains("backslash"), "{err}");
+        assert_eq!(a.listing(), pristine());
+    }
+
+    #[test]
+    fn a_name_of_each_non_portable_class_is_refused_and_nothing_is_written() {
+        // Task 158: every receive path ends in `save_received_file` (pinned by
+        // `every_receive_path_writes_only_through_save_received_file`), so a refusal
+        // here is a refusal on upload, P2P and `--local`.
+        for (name, reason) in [
+            ("c:notes.txt", "windows drive prefix"),
+            ("x::$DATA", "windows drive prefix"),
+            ("notes.txt::$DATA", "colon"),
+            ("a:b", "windows drive prefix"),
+            ("notes.", "trailing dot or space"),
+            ("notes ", "trailing dot or space"),
+            ("CON", "reserved Windows device name"),
+            ("nul.txt", "reserved Windows device name"),
+            ("Lpt9.tar.gz", "reserved Windows device name"),
+            ("CONOUT$", "reserved Windows device name"),
+            ("COM\u{b2}.txt", "reserved Windows device name"),
+            ("tab\there.txt", "control character"),
+            ("esc\u{1b}[2J.txt", "control character"),
+            ("del\u{7f}.txt", "control character"),
+        ] {
+            let (a, err) = refused(name, "text/plain", ExtractOpts::default(), b"x");
+            assert!(err.contains(reason) && err.ends_with("Nothing was written."), "{name:?}: {err}");
+            assert!(!err.contains(|c: char| c.is_control()), "{name:?} must be shown escaped: {err:?}");
+            assert_eq!(a.listing(), pristine(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn look_alike_names_are_still_saved() {
+        for name in ["console.txt", "com10", "lpt", "a.b.c", "CONTRACT.md", "ünï.txt", ".gitignore"] {
+            let a = arena();
+            save_received_file(b"x", name, "text/plain", a.dir(), ExtractOpts::default()).unwrap();
+            assert!(a.out.join(name).is_file(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_share_with_a_hidden_top_level_name_is_refused_and_nothing_is_pruned() {
+        // `.ssh.zip` with `-o ~` and `--replace-delete` would prune `~/.ssh`.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        for name in [".ssh.zip", ".Config.ZIP", "..x.zip"] {
+            let a = arena();
+            let victim = a.out.join(name.trim_end_matches(".zip").trim_end_matches(".ZIP"));
+            std::fs::create_dir(&victim).unwrap();
+            std::fs::write(victim.join("id_rsa"), b"private").unwrap();
+            let opts = ExtractOpts { no_extract: false, replace_delete: true, yes: false };
+            let err = save_received_file(&zip_bytes, name, crate::archive::FOLDER_MIME, a.dir(), opts)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("starts with a dot") && err.ends_with("Nothing was written."), "{name:?}: {err}");
+            assert_eq!(std::fs::read(victim.join("id_rsa")).unwrap(), b"private", "{name:?} must not be pruned");
+            assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1, "{name:?}: nothing extracted into it");
+        }
+    }
+
+    #[test]
+    fn a_hidden_zip_is_still_saved_as_a_file_and_dot_names_inside_a_folder_extract() {
+        let a = arena();
+        let opts = ExtractOpts { no_extract: true, replace_delete: false, yes: false };
+        save_received_file(b"PK", ".ssh.zip", crate::archive::FOLDER_MIME, a.dir(), opts).unwrap();
+        assert!(a.out.join(".ssh.zip").is_file(), "with --no-extract only the file rule applies");
+
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("proj");
+        std::fs::create_dir_all(folder.join(".hidden")).unwrap();
+        std::fs::write(folder.join(".gitignore"), b"target").unwrap();
+        std::fs::write(folder.join(".hidden/x.txt"), b"x").unwrap();
+        let zip_path = work.path().join("p.zip");
+        crate::archive::pack(&folder, &zip_path).unwrap();
+        let bytes = std::fs::read(&zip_path).unwrap();
+        let a = arena();
+        save_received_file(&bytes, "proj.zip", crate::archive::FOLDER_MIME, a.dir(), ExtractOpts::default()).unwrap();
+        assert_eq!(std::fs::read(a.out.join("proj/.gitignore")).unwrap(), b"target");
+        assert!(a.out.join("proj/.hidden/x.txt").is_file());
+    }
+
+    #[test]
+    fn dot_dot_and_dot_names_are_refused() {
+        for (name, reason) in [("..", "\"..\" traversal"), (".", "\".\" component"), ("", "empty path")] {
+            let (a, err) = refused(name, "text/plain", ExtractOpts::default(), b"x");
+            assert!(err.contains(reason), "{name:?}: {err}");
+            assert_eq!(a.listing(), pristine(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_share_named_dot_dot_dot_zip_cannot_extract_into_the_parent_of_the_output_dir() {
+        // `...zip` minus `.zip` is `..`: without the guard it extracts into the
+        // parent of -o and `--replace-delete` deletes the sentinels there.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let opts = ExtractOpts { no_extract: false, replace_delete: true, yes: false };
+        let (a, err) = refused("...zip", crate::archive::FOLDER_MIME, opts, &zip_bytes);
+        assert!(err.contains("the folder it would extract into is \"..\"") && err.contains("\"...zip\""), "{err}");
+        assert_eq!(a.listing(), pristine(), "the sentinels beside -o must survive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_in_the_output_dir_cannot_be_extracted_into_or_pruned() {
+        // Task 159, the task-144 review's case: `-o/link` points at `../elsewhere`, a received
+        // `link.zip` with `--replace-delete` must neither write nor delete there.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let a = arena();
+        let elsewhere = a.root.path().join("sentinel_dir");
+        std::os::unix::fs::symlink("../sentinel_dir", a.out.join("link")).unwrap();
+        let opts = ExtractOpts { no_extract: false, replace_delete: true, yes: false };
+        let err = save_received_file(&zip_bytes, "link.zip", crate::archive::FOLDER_MIME, a.dir(), opts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(elsewhere.join("inner.txt")).unwrap(), b"keep me too", "not pruned");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1, "nothing written there");
+        assert_eq!(std::fs::read(a.root.path().join("sentinel.txt")).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn a_folder_share_named_dot_zip_cannot_extract_into_the_output_dir_itself() {
+        // `.zip` minus `.zip` is empty: without the guard it extracts into -o and
+        // `--replace-delete` deletes the files already there.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let a = arena();
+        std::fs::write(a.out.join("mine.txt"), b"one").unwrap();
+        std::fs::write(a.out.join("yours.txt"), b"two!").unwrap();
+        let opts = ExtractOpts { no_extract: false, replace_delete: true, yes: false };
+        let err = save_received_file(&zip_bytes, ".zip", crate::archive::FOLDER_MIME, a.dir(), opts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the folder it would extract into is empty") && err.contains("\".zip\""), "{err}");
+        let mut expect = pristine();
+        expect.push("out/mine.txt (3 bytes)".into());
+        expect.push("out/yours.txt (4 bytes)".into());
+        expect.sort();
+        assert_eq!(a.listing(), expect, "both existing files must be intact and nothing extracted");
+    }
+
+    #[test]
+    fn a_folder_share_named_dot_dot_zip_is_refused() {
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let (a, err) = refused("..zip", crate::archive::FOLDER_MIME, ExtractOpts::default(), &zip_bytes);
+        assert!(err.contains("the folder it would extract into is \".\"") && err.contains("\"..zip\""), "{err}");
+        assert_eq!(a.listing(), pristine());
+    }
+
+    #[test]
+    fn a_refused_name_is_shown_escaped_never_raw() {
+        let (a, err) = refused("\u{1b}[31mred/../x.txt", "text/plain", ExtractOpts::default(), b"x");
+        assert!(!err.contains('\u{1b}'), "a raw ESC byte would reach the terminal: {err:?}");
+        assert!(err.contains("\\u{1b}[31mred"), "{err}");
+        assert_eq!(a.listing(), pristine());
+    }
+
+    #[test]
+    fn a_plain_received_name_is_saved_inside_the_output_dir() {
+        let a = arena();
+        save_received_file(b"hello", "report.txt", "text/plain", a.dir(), ExtractOpts::default()).unwrap();
+        assert_eq!(std::fs::read(a.out.join("report.txt")).unwrap(), b"hello");
+        let mut expect = pristine();
+        expect.push("out/report.txt (5 bytes)".into());
+        expect.sort();
+        assert_eq!(a.listing(), expect);
+    }
+
+    #[test]
+    fn the_file_rule_still_applies_with_no_extract() {
+        // --no-extract skips only the folder-root rule, never the file rule.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let opts = ExtractOpts { no_extract: true, replace_delete: false, yes: false };
+        let (a, err) = refused("../escape.zip", crate::archive::FOLDER_MIME, opts, &zip_bytes);
+        assert!(err.contains("\"..\" traversal"), "{err}");
+        assert_eq!(a.listing(), pristine());
+    }
+
+    #[test]
+    fn a_file_named_dot_dot_dot_zip_is_saved_inside_the_output_dir_with_no_extract() {
+        // With --no-extract only the file rule applies, and `...zip` is a valid name.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let a = arena();
+        let opts = ExtractOpts { no_extract: true, replace_delete: true, yes: false };
+        save_received_file(&zip_bytes, "...zip", crate::archive::FOLDER_MIME, a.dir(), opts).unwrap();
+        assert_eq!(std::fs::read(a.out.join("...zip")).unwrap(), zip_bytes);
+        let mut expect = pristine();
+        expect.push(format!("out/...zip ({} bytes)", zip_bytes.len()));
+        expect.sort();
+        assert_eq!(a.listing(), expect, "saved as a file in -o, nothing extracted, nothing pruned");
+    }
+
+    // ── fix pass 1 (task 144) ────────────────────────────────────────────
+
+    /// The production half of this file: everything before the test module, with
+    /// whole-line `//` comments blanked (a comment that names a needle must not
+    /// hide or fake a hit). The module must be the last item, so nothing that
+    /// runs in production can sit after it.
+    fn production_half() -> String {
+        let text = include_str!("get.rs");
+        let marker = "\n#[cfg(test)]\nmod tests {";
+        let cut = text.find(marker).expect("the test module");
+        assert_eq!(text.matches(marker).count(), 1);
+        for line in text[cut + marker.len()..].lines() {
+            for item in ["fn ", "pub fn ", "async fn ", "pub async fn ", "impl ", "static ", "const ", "struct ", "enum "] {
+                assert!(!line.starts_with(item), "production code after the test module: {line}");
+            }
+        }
+        text[..cut]
+            .lines()
+            .map(|l| if l.trim_start().starts_with("//") { "" } else { l })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// SOURCE-SHAPE TEST (task 247): the recipient stops queueing candidates inside the sync
+    /// handover, after the single-payload loop returns the candidate queue and before
+    /// `receive_sync` runs.
+    #[test]
+    fn source_shape_the_recipient_ignores_ice_in_the_sync_handover_before_receive_sync() {
+        let code = production_half();
+        assert_eq!(code.matches("control.events.ignore_ice()").count(), 1, "exactly one call");
+        let ice = code.find("control.events.ignore_ice()").unwrap();
+        let restore = code.find("control.events.ice = late_ice;").expect("the queue is restored");
+        let sync = code.find("receive_sync(&mut receiver").expect("the sync");
+        assert!(restore < ice && ice < sync, "after the queue is restored, before the sync starts");
+    }
+
+    /// SOURCE-SHAPE TEST (the harness cannot hold a flood and a data event ready at the same
+    /// instant): in the recipient's transfer loop the late-candidate arm comes after every other
+    /// arm and is the last, so a flood can never keep a frame, the stall tick or a disconnect
+    /// waiting. (Re-review R2.)
+    #[test]
+    fn source_shape_the_late_candidate_arm_of_the_recipient_comes_after_every_data_arm_and_last() {
+        let code = production_half();
+        let arm = "late = late_ice.recv(), if late_ice_open =>";
+        assert_eq!(code.matches(arm).count(), 1);
+        let at = code.find(arm).unwrap();
+        let end = code.find("control.events.ice = late_ice;").expect("the restore after the loop");
+        let loop_start = code[..at].rfind("biased;").expect("the select is biased");
+        let before = &code[loop_start..at];
+        for data in ["_ = peer_disconnected.recv() =>", "event = receiver.next_event() =>", "_ = stall_tick.tick() =>"] {
+            assert!(before.contains(data), "the arm `{data}` comes before the late-candidate arm");
+        }
+        assert_eq!(code[at..end].matches("=>").count(), 1, "the late-candidate arm is the last of the select");
+    }
+
+    #[test]
+    fn the_hold_record_gives_the_time_between_the_confirmation_and_the_close_and_nothing_before_both() {
+        assert_eq!(hold_seen::take(), None, "nothing recorded");
+        hold_seen::confirmed();
+        assert_eq!(hold_seen::take(), None, "confirmed but not closed");
+        hold_seen::confirmed();
+        hold_seen::closing();
+        assert!(hold_seen::take().is_some());
+        assert_eq!(hold_seen::take(), None, "taking forgets it");
+    }
+
+    #[test]
+    fn a_confirmation_that_could_not_be_sent_is_said_in_the_verbose_log_and_one_that_was_sent_says_nothing() {
+        let _ = crate::commands::log::take_captured();
+        say_if_the_confirmation_was_not_sent(Ok(()));
+        assert_eq!(crate::commands::log::take_captured(), Vec::<String>::new());
+        say_if_the_confirmation_was_not_sent(Err(anyhow::anyhow!("event loop closed")));
+        assert_eq!(crate::commands::log::take_captured(), ["  · could not send the confirmation: event loop closed"]);
+    }
+
+    /// SOURCE-SHAPE TEST (task 166): in the online recipient's success arm the order is the contract's:
+    /// the checksum's digest, then the save (off the async thread, with progress while it works), then
+    /// the sealed confirmation, then `p2p:complete`, then the hold until the sender closes; the one
+    /// `send_binary` of the confirmation is after the save and the one `control.complete` follows it.
+    /// A recipient that confirmed before the save would confirm content it may fail to keep.
+    #[test]
+    fn source_shape_the_confirmation_follows_the_save_and_precedes_the_complete_and_the_hold() {
+        let code = production_half();
+        let arm = &code[code.find("            Ok(()) => {\n                super::log::blank();").expect("the success arm")..code.find("Err(e) if e.downcast_ref::<NameRefusal>().is_some() =>").expect("the refusal arm")];
+        let at = |needle: &str| arm.find(needle).expect("every step of the contract's order is in the success arm");
+        let order = [
+            at("let digest = crate::crypto::sha256_raw(&plaintext_buf);"),
+            at("super::p2p_stages::while_working("),
+            at("save_received_file(&content, &filename, &mime, &dir, extract_opts)"),
+            at("crate::p2p::reply::seal_confirmation(sealer, &digest)"),
+            at("control.complete(Role::Recipient)"),
+            at("CONFIRMED_HOLD"),
+            at("hold_until_the_sender_is_done("),
+            at("receiver.close();"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "digest, save, confirmation, complete, hold (with its time), close: {order:?}");
+        assert_eq!(arm.matches("seal_confirmation(").count(), 1, "one confirmation per completed receive");
+        assert_eq!(arm.matches("control.complete(").count(), 1);
+        assert!(!arm.contains("receiver.close();\n                let _ = control.complete"), "the channel is not closed before the sender had the frame");
+        // The save runs with core kept informed at the pacer's own cadence.
+        assert!(arm.contains("super::p2p_stages::PROGRESS_EVERY") && arm.contains("|due| progress.data(due, &control)"));
+        // No other `send_binary` of a confirmation anywhere in the file, and no failure path has one.
+        assert_eq!(code.matches("seal_confirmation(").count(), 1);
+    }
+
+    /// SOURCE-SHAPE TEST (a control whose candidate queue alone is closed cannot be made: its
+    /// queues close together and the disconnect arm, first, would answer): the arm hands what it
+    /// read to `late_candidate_arrived` with the flag its own guard reads, so a closed queue turns
+    /// it off; with `&mut true` it would be ready for ever (re-review R3). The function's own
+    /// behaviour is tested in `p2p_stages`.
+    #[test]
+    fn source_shape_a_closed_candidate_queue_turns_the_recipients_late_arm_off() {
+        let code = production_half();
+        // (The needle is built from two pieces so a text-substituting mutation of the production
+        // line cannot rewrite the test's own copy of it.)
+        let call = concat!("super::p2p_stages::late_candidate_arrived(late, &mut ", "late_ice_open);");
+        assert_eq!(code.matches(call).count(), 1);
+        assert_eq!(code.matches("late_candidate_arrived(").count(), 1, "no other way of handling a late candidate");
+        assert_eq!(code.matches("let mut late_ice_open = true;").count(), 1);
+    }
+
+    /// The function a byte offset of `code` sits in: the last item header at
+    /// column 0 before it.
+    fn enclosing_fn(code: &str, at: usize) -> String {
+        let mut name = String::new();
+        let mut offset = 0;
+        for line in code.lines() {
+            if offset > at {
+                break;
+            }
+            for head in ["pub async fn ", "pub fn ", "async fn ", "fn "] {
+                if let Some(rest) = line.strip_prefix(head) {
+                    name = rest.split(['(', '<']).next().unwrap().to_owned();
+                    break;
+                }
+            }
+            offset += line.len() + 1;
+        }
+        name
+    }
+
+    /// Each receive path writes a received file only through
+    /// `save_received_file` (so the name check always runs first). A raw
+    /// `fs::write` in a path, or a second way to create a file, fails here.
+    #[test]
+    fn every_receive_path_writes_only_through_save_received_file() {
+        let code = production_half();
+        // The only ways to put bytes in a file, and where each may appear.
+        let creators: [(&str, &[&str]); 8] = [
+            ("fs::write(", &[]),
+            ("File::create(", &[]),
+            ("File::create_new(", &[]),
+            ("File::options(", &[]),
+            ("fs::copy(", &[]),
+            ("fs::rename(", &[]),
+            ("OpenOptions", &["write_new_file"]),
+            (".write_all(", &["write_new_file"]),
+        ];
+        for (needle, allowed_in) in creators {
+            let found: Vec<String> = code.match_indices(needle).map(|(at, _)| enclosing_fn(&code, at)).collect();
+            assert_eq!(found, allowed_in, "`{needle}` found in {found:?}: a received file must be written only by write_new_file");
+        }
+        let calls: Vec<String> = code
+            .match_indices("write_new_file(")
+            .filter(|(at, _)| !code[..*at].ends_with("fn "))
+            .map(|(at, _)| enclosing_fn(&code, at))
+            .collect();
+        assert_eq!(calls, ["save_received_file"], "write_new_file is called by save_received_file only");
+
+        let mut callers: Vec<String> = code
+            .match_indices("save_received_file(")
+            .filter(|(at, _)| !code[..*at].ends_with("fn "))
+            .map(|(at, _)| enclosing_fn(&code, at))
+            .collect();
+        callers.sort();
+        assert_eq!(callers, ["deliver", "output_received", "run_local", "run_p2p"], "upload, --p2p and --local each save through it (`--local` saves a file on a blocking thread under keepalives, text through `output_received`)");
+    }
+
+    #[test]
+    fn the_source_scan_sees_a_write_and_names_the_function_it_is_in() {
+        let code = "fn a() {\n    std::fs::write(x, y);\n}\nasync fn b<T>() {\n    f();\n}\n";
+        let at = code.find("fs::write(").unwrap();
+        assert_eq!(enclosing_fn(code, at), "a");
+        assert_eq!(enclosing_fn(code, code.find("f();").unwrap()), "b");
+        assert_eq!(enclosing_fn(code, 0), "a");
+        assert_eq!(enclosing_fn("", 0), "");
+        // The module cut is real: this file's own production half has no test code.
+        let production = production_half();
+        assert!(production.contains("fn save_received_file(") && !production.contains("fn production_half("));
+    }
+
+    /// `save_received_file` checks the name (and the folder root) before the
+    /// extension prompt, the de-duplication and the write. The pseudo-terminal
+    /// test in `tests/received_names.rs` proves it by running; this proves it
+    /// everywhere, from the source order. The check itself is `vet_received_name`
+    /// (task 160: the P2P and `--local` recipients run it on the first frame too).
+    #[test]
+    fn save_received_file_checks_the_name_before_the_prompt_and_the_write() {
+        let code = production_half();
+        let start = code.find("fn save_received_file(").unwrap();
+        let end = start + code[start..].find("\n}\n").unwrap();
+        let body = &code[start..end];
+        let at = |needle: &str| {
+            assert!(body.contains(needle), "`{needle}` is missing from save_received_file");
+            body.find(needle).unwrap()
+        };
+        let check = at("vet_received_name(");
+        let prompt = at("confirm_unsafe_file(");
+        let dedup = at("deduplicate_path(");
+        let write = at("write_new_file(");
+        assert!(check < prompt, "the name check must come before the extension prompt");
+        assert!(prompt < write && dedup < write && check < dedup);
+        assert_eq!(body.matches("confirm_unsafe_file(").count(), 1);
+
+        // The check is the file rule and the folder-root rule, in that order.
+        let vet_start = code.find("fn vet_received_name(").unwrap();
+        let vet_end = vet_start + code[vet_start..].find("\n}\n").unwrap();
+        let vet = &code[vet_start..vet_end];
+        assert!(vet.find("received_file_path(").unwrap() < vet.find("received_folder_root(").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_already_in_the_output_dir_is_never_followed_by_a_plain_name() {
+        // The review's layout: a dangling `ghost.txt` in -o pointing at a file
+        // beside -o. `exists()` says it is absent, a plain write would create the
+        // target outside -o. Built only inside this test's own folder.
+        let a = arena();
+        let planted = a.root.path().join("sentinel_dir/planted.txt");
+        let link = a.out.join("ghost.txt");
+        std::os::unix::fs::symlink("../sentinel_dir/planted.txt", &link).unwrap();
+        assert!(!planted.exists() && !link.exists(), "the link starts dangling");
+
+        let err = save_received_file(b"payload", "ghost.txt", "text/plain", a.dir(), ExtractOpts::default())
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("\"ghost.txt\"") && err.contains("already at the place"), "{err}");
+        assert!(err.ends_with("Nothing was written."), "{err}");
+        assert!(!planted.exists(), "the link must not be followed out of -o");
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../sentinel_dir/planted.txt"), "the link is untouched");
+        assert_eq!(std::fs::read(a.root.path().join("sentinel_dir/inner.txt")).unwrap(), b"keep me too");
+        let mut names: Vec<_> = std::fs::read_dir(&a.out).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["ghost.txt"], "nothing else appears in -o");
+    }
+
+    #[test]
+    fn an_existing_name_is_not_overwritten_when_the_write_itself_finds_it() {
+        // write_new_file is what closes the gap after de-duplication: whatever
+        // is at the path when it opens, a file included, stays as it was.
+        let a = arena();
+        let target = a.out.join("taken.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let err = write_new_file(&target, b"new", "taken.txt").unwrap_err().to_string();
+        assert!(err.contains("\"taken.txt\"") && err.ends_with("Nothing was written."), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn any_other_write_failure_is_reported_as_the_io_error() {
+        let a = arena();
+        let missing = a.root.path().join("no_such_dir");
+        let err = save_received_file(b"x", "f.txt", "text/plain", missing.to_str().unwrap(), ExtractOpts::default())
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("Refused"), "{err}");
+        assert!(!missing.exists(), "the missing folder is not created");
+    }
+
+    #[tokio::test]
+    async fn a_received_name_that_says_not_found_is_refused_as_it_is_with_no_other_lookup() {
+        // The refusal quotes the name; "not found" in it must stay a refusal.
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "../not found.txt").await;
+        let a = arena();
+
+        let err = run("k7m29xqp4tna", "mypassword", Some(a.dir().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.starts_with("Refused the received file name \"../not found.txt\""), "{err}");
+        assert_eq!(seen_paths(&server).await, ["/shares/k7m29xqp4tna/access", "/shares/k7m29xqp4tna/open"]);
+        assert_eq!(a.listing(), pristine());
+    }
+
     #[tokio::test]
     async fn decrypts_file_and_saves() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1536,10 +2313,10 @@ mod tests {
         let content = b"file content bytes";
 
         let (server, url) = mock_server().await;
-        mount_file_share(&server, "file1", content, password, "doc.zip").await;
+        mount_file_share(&server, "f1ne1abc", content, password, "doc.zip").await;
 
         let dir = tmp.path().to_str().unwrap().to_owned();
-        run("https://example.com/s/file1", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("https://example.com/s/f1ne1abc", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1550,14 +2327,15 @@ mod tests {
     #[tokio::test]
     async fn propagates_share_unavailable() {
         let (server, url) = mock_server().await;
+        // The `access` call is made first (task 120), so the 404 under test
+        // is the one core answers there.
         Mock::given(method("GET"))
-            .and(path("/shares/gone/metadata"))
-            .respond_with(ResponseTemplate::new(404))
+            .and(path("/shares/gone1234/access"))
+            .respond_with(core_not_found())
             .mount(&server)
             .await;
 
-        // Use full URL so it's parsed as explicit server mode (no P2P fallback)
-        let share_url = format!("{}/s/gone", url);
+        let share_url = format!("{}/s/gone1234", url);
         let err = run(share_url, "password", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap_err();
@@ -1572,18 +2350,23 @@ mod tests {
 
     // ── P2P verify pre-connect ────────────────────────────────────────────────
 
+    /// The parameters core serves with a session (task 156): the design vector's.
+    fn session_proof_metadata() -> serde_json::Value {
+        serde_json::json!({"salt": "AAECAwQFBgcICQoLDA0ODw==", "iterations": 250000, "kdf": "PBKDF2"})
+    }
+
     #[tokio::test]
     async fn p2p_expired_session_errors_before_verify() {
         let (server, url) = mock_server().await;
         Mock::given(method("GET"))
-            .and(path("/p2p/sessions/s1"))
+            .and(path("/p2p/sessions/sess01"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "sessionId": "s1", "status": "expired", "expiresAt": ""
+                "sessionId": "sess01", "status": "expired", "expiresAt": "", "proofMetadata": session_proof_metadata()
             })))
             .mount(&server)
             .await;
 
-        let err = run("https://nullseal.com/p2p/s1", "password", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
+        let err = run("https://nullseal.com/p2p/sess01", "password", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap_err();
         assert!(err.to_string().to_lowercase().contains("expired"));
@@ -1595,41 +2378,83 @@ mod tests {
         // alongside the server's 404), not let the receiver reach "Waiting for sender".
         let (server, url) = mock_server().await;
         Mock::given(method("GET"))
-            .and(path("/p2p/sessions/sfin"))
+            .and(path("/p2p/sessions/sessfn"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "sessionId": "sfin", "status": "finished", "expiresAt": ""
+                "sessionId": "sessfn", "status": "finished", "expiresAt": "", "proofMetadata": session_proof_metadata()
             })))
             .mount(&server)
             .await;
 
-        let err = run("https://nullseal.com/p2p/sfin", "password", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
+        let err = run("https://nullseal.com/p2p/sessfn", "password", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap_err();
         assert!(err.to_string().to_lowercase().contains("no longer available"));
     }
 
+    /// Core refuses the proof; the CLI says so. Task 156 rides on this flow, so
+    /// the one `log` closure serves all of it: the `verify` body is the proof of
+    /// the password for the session's own salt and count (computed here with the
+    /// crates, and not the old SHA-256 of the password), and parameters the build
+    /// refuses are an error of their own, never a wrong password, with no
+    /// `verify` request.
     #[tokio::test]
     async fn p2p_wrong_password_from_verify() {
+        let mut log = |_: &str| {};
         let (server, url) = mock_server().await;
         Mock::given(method("GET"))
-            .and(path("/p2p/sessions/s2"))
+            .and(path("/p2p/sessions/sess02"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "sessionId": "s2", "status": "waiting", "expiresAt": ""
+                "sessionId": "sess02", "status": "waiting", "expiresAt": "", "proofMetadata": session_proof_metadata()
             })))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/p2p/sessions/s2/verify"))
+            .and(path("/p2p/sessions/sess02/verify"))
             .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
                 "code": "wrong_password", "attemptsLeft": 1
             })))
+            .expect(1)
             .mount(&server)
             .await;
 
-        let err = run("https://nullseal.com/p2p/s2", "password", None, Some(url), false, ExtractOpts::default(), &mut |_| {})
+        let err = run("https://nullseal.com/p2p/sess02", "password", None, Some(url), false, ExtractOpts::default(), &mut log)
             .await
             .unwrap_err();
         assert!(err.to_string().to_lowercase().contains("wrong password"));
+        let posts: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        let expected = crate::share_proof::independent::proof("password", "AAECAwQFBgcICQoLDA0ODw==", 250_000);
+        assert_eq!(posts, vec![serde_json::json!({"proof": expected})]);
+        assert_ne!(posts[0]["proof"], crate::crypto::sha256_hex("password"));
+
+        for (what, metadata) in [
+            ("another kdf", serde_json::json!({"salt": "AAECAwQFBgcICQoLDA0ODw==", "iterations": 250000, "kdf": "argon2"})),
+            ("too few iterations", serde_json::json!({"salt": "AAECAwQFBgcICQoLDA0ODw==", "iterations": 10, "kdf": "PBKDF2"})),
+            ("a short salt", serde_json::json!({"salt": "AAEC", "iterations": 250000, "kdf": "PBKDF2"})),
+        ] {
+            let (server, url) = mock_server().await;
+            Mock::given(method("GET"))
+                .and(path("/p2p/sessions/sess04"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "sessionId": "sess04", "status": "waiting", "expiresAt": "", "proofMetadata": metadata
+                })))
+                .mount(&server)
+                .await;
+
+            let err = run("https://nullseal.com/p2p/sess04", "password", None, Some(url), false, ExtractOpts::default(), &mut log)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!err.to_lowercase().contains("wrong password"), "{what}: {err}");
+            let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
+            assert_eq!(posts, 0, "{what}: no verify request");
+        }
     }
 
     // ── parse_share_url: additional edge cases ───────────────────────────
@@ -1694,10 +2519,10 @@ mod tests {
         let content = b"file content here";
 
         let (server, url) = mock_server().await;
-        mount_file_share(&server, "fid2", content, password, "test.pdf").await;
+        mount_file_share(&server, "f1d2abcd", content, password, "test.pdf").await;
 
         let dir = tmp.path().to_str().unwrap().to_owned();
-        run("s/fid2", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
+        run("s/f1d2abcd", password, Some(dir.clone()), Some(url), false, ExtractOpts::default(), &mut |_| {})
             .await
             .unwrap();
 
@@ -1712,72 +2537,844 @@ mod tests {
         assert_eq!(parsed, ParsedUrl::BareId { id: "bare123".into() });
     }
 
-    // ── Resume logic: sender restart detection ───────────────────────────
-
-    /// Simulate the receiver's accumulated state when sender reports
-    /// resumeFromChunk = 0 but receiver expected to resume from chunk N.
-    /// The receiver must discard accumulated data to avoid corruption.
+    /// The recipient tells its `Expiry` whether a channel ever opened (a manual retry after the
+    /// session's time ran out says only that it expired), and ticks its engine from the moment the
+    /// metadata frame set it up (task 163).
     #[test]
-    fn resume_mismatch_resets_accumulated_chunks() {
-        let mut all_chunks: Vec<String> = vec!["aaaa".into(), "bbbb".into(), "cccc".into()];
-        let mut last_chunk_index: i64 = 2; // received chunks 0,1,2
-        let sender_resume_from: usize = 0; // sender restarted from 0!
-        let expected_start: usize = (last_chunk_index as usize) + 1; // expected 3
-
-        // This replicates the logic in run_p2p (line ~265)
-        if sender_resume_from < expected_start && !all_chunks.is_empty() {
-            all_chunks.clear();
-            last_chunk_index = if sender_resume_from == 0 {
-                -1
-            } else {
-                sender_resume_from as i64 - 1
-            };
-        }
-
-        assert!(all_chunks.is_empty(), "accumulated chunks must be cleared on mismatch");
-        assert_eq!(last_chunk_index, -1, "chunk index must reset to -1 when sender starts from 0");
+    fn the_p2p_recipient_wires_its_expiry_and_its_stall_clock() {
+        let code = production_half();
+        assert_eq!(code.matches("Expiry { at, met: connected_once }").count(), 1);
+        assert_eq!(code.matches("adapter.started(now_ms());").count(), 1);
+        assert_eq!(code.matches("adapter.control_activity(now_ms());").count(), 1);
+        assert_eq!(code.matches("adapter.tick(now_ms())").count(), 1);
     }
 
-    /// When sender resumes from the expected offset, accumulated data is kept.
+    // ── The hand-over at a metadata frame (the receive buffer) ───────────
+
+    /// Three chunks of four bytes the recipient holds, and a sender that starts over
+    /// (resumeFromChunk 0): the buffer is emptied, or the file would have its start twice.
     #[test]
-    fn resume_match_preserves_accumulated_chunks() {
-        let mut all_chunks: Vec<String> = vec!["aaaa".into(), "bbbb".into()];
-        let mut last_chunk_index: i64 = 1; // received chunks 0,1
-        let sender_resume_from: usize = 2; // sender resumes from chunk 2 — correct!
-        let expected_start: usize = (last_chunk_index as usize) + 1;
-
-        if sender_resume_from < expected_start && !all_chunks.is_empty() {
-            all_chunks.clear();
-            last_chunk_index = if sender_resume_from == 0 {
-                -1
-            } else {
-                sender_resume_from as i64 - 1
-            };
-        }
-
-        assert_eq!(all_chunks.len(), 2, "chunks must be preserved when resume matches");
-        assert_eq!(last_chunk_index, 1, "chunk index must stay unchanged");
+    fn a_sender_that_starts_over_empties_the_accumulated_chunks() {
+        let mut buf: Vec<u8> = b"aaaabbbbcccc".to_vec();
+        assert_eq!(crate::p2p::receiver_engine::hand_over(&mut buf, 0, 4), 0);
+        assert!(buf.is_empty(), "accumulated chunks must be cleared when the sender starts from 0");
     }
 
-    /// When sender partially resumes (e.g. got resume frame late, starts from chunk 1
-    /// but receiver had chunks 0,1,2), receiver discards and trusts the sender.
+    /// The sender resumes exactly where the recipient is: everything is kept.
     #[test]
-    fn resume_partial_mismatch_resets_to_sender_offset() {
-        let mut all_chunks: Vec<String> = vec!["aaaa".into(), "bbbb".into(), "cccc".into()];
-        let mut last_chunk_index: i64 = 2;
-        let sender_resume_from: usize = 1; // sender resumes from chunk 1, not 3
-        let expected_start: usize = (last_chunk_index as usize) + 1;
+    fn a_sender_that_resumes_where_the_recipient_is_keeps_the_accumulated_chunks() {
+        let mut buf: Vec<u8> = b"aaaabbbb".to_vec();
+        assert_eq!(crate::p2p::receiver_engine::hand_over(&mut buf, 2, 4), 2);
+        assert_eq!(buf, b"aaaabbbb");
+    }
 
-        if sender_resume_from < expected_start && !all_chunks.is_empty() {
-            all_chunks.clear();
-            last_chunk_index = if sender_resume_from == 0 {
-                -1
-            } else {
-                sender_resume_from as i64 - 1
-            };
+    /// The sender resumes behind the recipient (it got the resume point late): the buffer is
+    /// cut back to the sender's resume point, which the sender then re-sends from.
+    #[test]
+    fn a_sender_that_resumes_behind_the_recipient_cuts_the_buffer_to_its_resume_point() {
+        let mut buf: Vec<u8> = b"aaaabbbbcccc".to_vec();
+        assert_eq!(crate::p2p::receiver_engine::hand_over(&mut buf, 1, 4), 1);
+        assert_eq!(buf, b"aaaa");
+    }
+
+    /// The sender resumes ahead of the recipient (a fresh recipient, a sender that remembers an
+    /// earlier attempt): nothing is thrown away and the engine starts where the buffer ends, so it
+    /// asks the sender for what lies between. An engine that started at the sender's
+    /// point would leave a hole in the buffer.
+    #[test]
+    fn a_sender_that_resumes_ahead_of_the_recipient_leaves_the_buffer_and_starts_where_it_ends() {
+        let mut buf: Vec<u8> = b"aaaa".to_vec();
+        assert_eq!(crate::p2p::receiver_engine::hand_over(&mut buf, 3, 4), 1);
+        assert_eq!(buf, b"aaaa");
+    }
+
+    /// The final check of the whole assembled content (task 163).
+    #[test]
+    fn the_content_check_passes_a_match_and_a_frame_without_a_checksum_and_fails_anything_else() {
+        let sum = sha256_bytes(b"hello");
+        assert_eq!(verify_checksum(&sum, b"hello"), Ok(()));
+        assert_eq!(verify_checksum("", b"hello"), Ok(()), "a frame without a checksum is not checked");
+        assert_eq!(verify_checksum(&sum, b"hellp"), Err(ChecksumMismatch));
+        assert_eq!(verify_checksum(&"0".repeat(64), b"hello"), Err(ChecksumMismatch));
+        assert_eq!(verify_checksum(&sum, b""), Err(ChecksumMismatch));
+        let said = ChecksumMismatch.to_string();
+        assert!(said.contains("nothing was saved") && said.contains("share again"), "{said}");
+    }
+
+    // ── Bare-code routing by length (task 095) ───────────────────────────
+
+    /// What core answers when a share or session is not there.
+    fn core_not_found() -> ResponseTemplate {
+        ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "statusCode": 404, "message": "share_unavailable", "error": "Not Found"
+        }))
+    }
+
+    thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The `log` callback these tests pass: it records what `get` prints as the
+    /// result (the text of a share). `bare_twelve_character_code_decrypts_a_text_share`
+    /// asserts it.
+    fn collector() -> impl FnMut(&str) {
+        |s: &str| LOGGED.with(|l| l.borrow_mut().push(s.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn bare_twelve_character_code_decrypts_a_text_share() {
+        let (server, url) = mock_server().await;
+        mount_text_share(&server, "k7m29xqp4tna", b"typed by code", "mypassword").await;
+        LOGGED.with(|l| l.borrow_mut().clear());
+
+        run("K7M2-9XQP-4TNA", "mypassword", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap();
+        assert_eq!(LOGGED.with(|l| l.borrow().clone()), ["typed by code"]);
+    }
+
+    /// The request paths a mock server saw, in order.
+    async fn seen_paths(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bare_twelve_character_code_goes_straight_to_the_upload_flow() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/shares/k7m29xqp4tna/access"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        // Typed in the grouped, upper-case form.
+        let err = run("K7M2-9XQP-4TNA", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("not found"));
+        assert_eq!(
+            seen_paths(&server).await,
+            vec!["/shares/k7m29xqp4tna/access"],
+            "no P2P lookup may follow a 12-character code",
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_six_character_code_goes_straight_to_the_p2p_flow() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sessionId": "k7m9xq", "status": "expired", "expiresAt": "", "proofMetadata": session_proof_metadata()
+            })))
+            .mount(&server)
+            .await;
+
+        // Typed with a space instead of the dash.
+        let err = run("k7m 9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("expired"));
+        assert_eq!(
+            seen_paths(&server).await,
+            vec!["/p2p/sessions/k7m9xq"],
+            "no upload lookup may precede a 6-character code",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bare_code_of_a_length_no_share_or_session_has_is_refused_with_no_request() {
+        // 5, 7, 11 and 15 characters (and one that is only dashes): refused
+        // before any request, before any prompt.
+        for id in ["abcde", "abcdefg", "abcdefghijk", "abcdefghijklmno", "-----"] {
+            let (server, url) = mock_server().await;
+            let events = std::sync::Mutex::new(Vec::new());
+            let err = run_asking(id, None, "password", url, &events).await.unwrap_err();
+            assert_eq!(err.to_string(), crate::get_route::NOT_A_CODE, "{id}");
+            assert!(seen_paths(&server).await.is_empty(), "{id}: no request");
+            assert!(events.lock().unwrap().is_empty(), "{id}: no prompt");
         }
+    }
 
-        assert!(all_chunks.is_empty());
-        assert_eq!(last_chunk_index, 0, "chunk index must be sender_resume_from - 1");
+    #[tokio::test]
+    async fn a_prefixed_or_url_form_with_a_code_of_another_length_is_refused_with_no_request() {
+        for input in ["p2p/Sess-1", "sync/Sess-1", "s/Sess-1", "https://nullseal.com/s/abcdefghijklmno", "https://nullseal.com/p2p/abcde"] {
+            let (server, url) = mock_server().await;
+            let err = run(input, "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), crate::get_route::NOT_A_CODE, "{input}");
+            assert!(seen_paths(&server).await.is_empty(), "{input}: no request");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_valid_length_goes_to_its_own_flow_first_and_only() {
+        for (id, first) in [
+            ("k7m9xq", "/p2p/sessions/k7m9xq"),
+            ("k7m9xq2p", "/shares/k7m9xq2p/access"),
+            ("k7m9xq2pa", "/shares/k7m9xq2pa/access"),
+            ("k7m9xq2pab", "/shares/k7m9xq2pab/access"),
+            ("k7m29xqp4tna", "/shares/k7m29xqp4tna/access"),
+        ] {
+            let (server, url) = mock_server().await;
+            Mock::given(method("GET")).respond_with(core_not_found()).mount(&server).await;
+            let _ = run(id, "password", None, Some(url), false, ExtractOpts::default(), &mut collector()).await;
+            assert_eq!(seen_paths(&server).await, [first], "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixed_and_url_forms_keep_their_routing_and_normalise_short_ids() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sessionId": "k7m9xq", "status": "expired", "expiresAt": "", "proofMetadata": session_proof_metadata()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/shares/k7m29xqp4tna/access"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        for input in ["p2p/K7M-9XQ", "sync/k7m-9xq", "https://nullseal.com/p2p/k7m-9xq", "https://nullseal.com/sync/k7m-9xq"] {
+            let err = run(input, "password", None, Some(url.clone()), false, ExtractOpts::default(), &mut collector())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().to_lowercase().contains("expired"), "{input}");
+        }
+        for input in ["s/K7M2-9XQP-4TNA", "https://nullseal.com/s/k7m2-9xqp-4tna"] {
+            let err = run(input, "password", None, Some(url.clone()), false, ExtractOpts::default(), &mut collector())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().to_lowercase().contains("not found"), "{input}");
+        }
+        let paths = seen_paths(&server).await;
+        assert_eq!(paths.iter().filter(|p| *p == "/p2p/sessions/k7m9xq").count(), 4);
+        assert_eq!(paths.iter().filter(|p| *p == "/shares/k7m29xqp4tna/access").count(), 2);
+        assert_eq!(paths.len(), 6, "a prefixed or URL form never triggers the other flow");
+    }
+
+    // ── The server's new answers, as the recipient sees them (task 095) ──
+
+    #[tokio::test]
+    async fn a_404_on_verify_says_the_session_was_closed() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sessionId": "k7m9xq", "status": "waiting", "expiresAt": "", "proofMetadata": session_proof_metadata()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/p2p/sessions/k7m9xq/verify"))
+            .respond_with(core_not_found())
+            .mount(&server)
+            .await;
+
+        let err = run("k7m-9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), crate::answers::SESSION_CLOSED);
+    }
+
+    #[tokio::test]
+    async fn too_many_misses_on_a_session_lookup_names_the_wait() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "45")
+                    .set_body_json(serde_json::json!({"code": "too_many_misses"})),
+            )
+            .mount(&server)
+            .await;
+
+        let err = run("k7m9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Too many codes tried from this network. Try again in 45 seconds.");
+    }
+
+    #[tokio::test]
+    async fn too_many_misses_on_an_upload_lookup_is_the_end_of_it() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/shares/k7m29xqp4tna/access"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"code": "too_many_misses"})))
+            .mount(&server)
+            .await;
+
+        let err = run("k7m29xqp4tna", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Too many codes tried from this network. Try again in a few minutes.");
+        assert_eq!(seen_paths(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ip_blocked_on_verify_keeps_its_message() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sessionId": "k7m9xq", "status": "waiting", "expiresAt": "", "proofMetadata": session_proof_metadata()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/p2p/sessions/k7m9xq/verify"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"code": "ip_blocked"})))
+            .mount(&server)
+            .await;
+
+        let err = run("k7m9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Too many failed attempts. Try again in 1 hour.");
+    }
+
+    // ── A miss reads as a miss, not as a connectivity problem (F1) ───────
+
+    #[tokio::test]
+    async fn an_unknown_six_character_code_says_no_session_with_this_code() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/zzzzzz"))
+            .respond_with(core_not_found())
+            .mount(&server)
+            .await;
+
+        let err = run("zzz-zzz", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), crate::answers::NO_SESSION);
+        assert!(!err.to_string().contains("check server"));
+    }
+
+    #[tokio::test]
+    async fn a_p2p_prefixed_miss_says_no_session_too() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(core_not_found())
+            .mount(&server)
+            .await;
+
+        let err = run("p2p/k7m-9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), crate::answers::NO_SESSION);
+    }
+
+    #[tokio::test]
+    async fn a_twelve_character_miss_keeps_the_share_message() {
+        let (server, url) = mock_server().await;
+        // The 404 under test is the one `access` answers (task 120: it is the first call).
+        Mock::given(method("GET"))
+            .and(path("/shares/k7m29xqp4tna/access"))
+            .respond_with(core_not_found())
+            .mount(&server)
+            .await;
+
+        let err = run("k7m2-9xqp-4tna", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Share not found or already destroyed");
+    }
+
+    #[tokio::test]
+    async fn an_access_answer_that_is_not_the_one_shape_fails_with_no_further_request_and_writes_nothing() {
+        // `{"gated": false}`, `null`, a body of the wrong type, an empty object:
+        // nothing is read as another kind of share, so nothing else is asked.
+        for body in [
+            serde_json::json!({"shareId": "k7m29xqp4tna", "gated": false}),
+            serde_json::json!(null),
+            serde_json::json!("share"),
+            serde_json::json!({}),
+        ] {
+            let (server, url) = mock_server().await;
+            Mock::given(method("GET"))
+                .and(path("/shares/k7m29xqp4tna/access"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+            let a = arena();
+
+            let err = run("k7m29xqp4tna", "password", Some(a.dir().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), super::super::get_share::MALFORMED_ANSWER, "{body}");
+            assert_eq!(seen_paths(&server).await, ["/shares/k7m29xqp4tna/access"], "{body}");
+            assert_eq!(a.listing(), pristine(), "{body}: nothing written");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_access_404_of_any_wording_is_a_missing_share_with_no_further_request() {
+        // Nest's own unknown-route answer is not a way to another path.
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/shares/k7m29xqp4tna/access"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "message": "Cannot GET /shares/k7m29xqp4tna/access", "error": "Not Found", "statusCode": 404
+            })))
+            .mount(&server)
+            .await;
+
+        let err = run("k7m29xqp4tna", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Share not found or already destroyed");
+        assert_eq!(seen_paths(&server).await, ["/shares/k7m29xqp4tna/access"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_error_on_the_session_lookup_keeps_the_connectivity_hint() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let err = run("k7m9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("nullseal check server"), "{err}");
+    }
+
+    // ── Which 404 is "no such session" (G8) and the network path (G7) ───
+
+    #[tokio::test]
+    async fn a_404_that_is_not_cores_keeps_the_connectivity_hint() {
+        // A wrong server URL or a proxy: a 404 with some other body.
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/k7m9xq"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("<html>Not Found</html>"))
+            .mount(&server)
+            .await;
+
+        let err = run("k7m9xq", "password", None, Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("server returned HTTP 404"), "{err}");
+        assert!(err.to_string().contains("nullseal check server"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_network_failure_on_the_session_lookup_keeps_the_connectivity_hint() {
+        // Nothing listens on port 1.
+        let err = run("k7m9xq", "password", None, Some("http://127.0.0.1:1".into()), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Network error"), "{err}");
+        assert!(err.to_string().contains("nullseal check server"), "{err}");
+        assert_ne!(err.to_string(), crate::answers::NO_SESSION);
+    }
+
+    // ── Task 120: the share is looked up first, then the password is asked ──
+
+    /// `get::run` with a prompt that records when it is asked, in `events`.
+    async fn run_asking(
+        input: &str,
+        given: Option<&str>,
+        typed: &str,
+        server_url: String,
+        events: &std::sync::Mutex<Vec<String>>,
+    ) -> Result<()> {
+        super::run(
+            input,
+            given.map(str::to_owned),
+            &mut || {
+                events.lock().unwrap().push("prompt".into());
+                typed.to_owned()
+            },
+            None,
+            Some(server_url),
+            false,
+            ExtractOpts::default(),
+            &mut collector(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_share_is_looked_up_then_the_password_is_asked_once_then_it_is_opened() {
+        // The two ends of the share lengths: the order is the same for each.
+        for id in ["k7m9xq2p", "k7m29xqp4tna"] {
+            let (server, url) = mock_server().await;
+            mount_text_share(&server, id, b"top secret", "mypassword").await;
+            let events = std::sync::Mutex::new(Vec::new());
+            run_asking(id, None, "mypassword", url, &events).await.unwrap();
+            assert_eq!(
+                seen_paths(&server).await,
+                vec![format!("/shares/{id}/access"), format!("/shares/{id}/open")],
+                "{id}"
+            );
+            assert_eq!(*events.lock().unwrap(), ["prompt"], "asked once, after access");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_code_asks_for_the_password_before_any_request_and_makes_no_access_request() {
+        let (server, url) = mock_server().await;
+        let events = std::sync::Mutex::new(Vec::new());
+        let _ = run_asking("k7m9xq", None, "password", url, &events).await;
+        assert_eq!(*events.lock().unwrap(), ["prompt"]);
+        assert!(!seen_paths(&server).await.iter().any(|p| p.ends_with("/access")));
+    }
+
+    #[tokio::test]
+    async fn a_prompted_password_that_is_too_short_is_refused_on_both_routes() {
+        // A session (6 characters) and an upload share: each refuses an answer of "ab".
+        for (id, looked_up) in [("k7m9xq", false), ("k7m29xqp4tna", true)] {
+            let (server, url) = mock_server().await;
+            if looked_up {
+                mount_text_share(&server, id, b"x", "mypassword").await;
+            }
+            let events = std::sync::Mutex::new(Vec::new());
+            let err = run_asking(id, None, "ab", url, &events).await.unwrap_err();
+            assert!(err.to_string().contains("at least 3 characters"), "{id}");
+            assert_eq!(*events.lock().unwrap(), ["prompt"], "{id}");
+            let want: Vec<String> = if looked_up { vec![format!("/shares/{id}/access")] } else { vec![] };
+            assert_eq!(seen_paths(&server).await, want, "{id}: nothing but the lookup is requested");
+        }
+    }
+
+    #[test]
+    fn ask_for_password_answers_empty_in_pipe_mode_without_the_prompt_and_the_prompt_otherwise() {
+        let mut calls = 0;
+        let mut prompt = || {
+            calls += 1;
+            "typed".to_owned()
+        };
+        assert_eq!(ask_for_password(true, &mut prompt), "");
+        assert_eq!(ask_for_password(false, &mut prompt), "typed");
+        assert_eq!(calls, 1, "the prompt is called only outside pipe mode");
+    }
+
+    #[test]
+    fn a_password_of_exactly_the_minimum_length_is_accepted_and_one_character_fewer_is_refused() {
+        let asked = std::cell::Cell::new(0);
+        let mut ask = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 1 { "xyz" } else { "xy" }.to_owned()
+        };
+        assert_eq!(resolve_password(Some("abc"), &mut ask).unwrap(), "abc");
+        assert!(resolve_password(Some("ab"), &mut ask).unwrap_err().to_string().contains("at least 3"));
+        assert_eq!(asked.get(), 0, "a password given is never asked for");
+        assert_eq!(resolve_password(None, &mut ask).unwrap(), "xyz");
+        assert!(resolve_password(None, &mut ask).is_err(), "two characters from the prompt");
+    }
+
+    #[test]
+    fn resolve_password_uses_the_given_one_asks_only_without_and_checks_the_length() {
+        let mut asked = 0;
+        let mut ask = || {
+            asked += 1;
+            "from the prompt".to_owned()
+        };
+        assert_eq!(resolve_password(Some("given"), &mut ask).unwrap(), "given");
+        assert_eq!(resolve_password(None, &mut ask).unwrap(), "from the prompt");
+        assert!(resolve_password(Some("ab"), &mut ask).is_err());
+        assert_eq!(asked, 1);
+        let mut empty = String::new;
+        assert!(resolve_password(None, &mut empty).unwrap_err().to_string().contains("at least 3"));
+    }
+
+    // Task 234: an opener counts UTF-8 bytes (what the key derivation sees), at least 3, never scalars.
+    // Vectors of the task 231 note, section 7 ("New open" column).
+    const OPEN_PASSWORDS: [(&str, bool); 11] = [
+        ("ab", false),
+        ("abc", true),
+        ("\u{e9}", false),
+        ("\u{e9}a", true),
+        ("e\u{301}a", true),
+        ("\u{1F600}", true),
+        ("\u{1F600}a", true),
+        ("\u{65e5}\u{672c}", true),
+        ("\u{65e5}\u{672c}\u{8a9e}", true),
+        ("\u{1F44D}\u{1F3FD}", true),
+        ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", true),
+    ];
+
+    #[test]
+    fn an_opener_counts_utf8_bytes_for_the_password() {
+        for (password, accepted) in OPEN_PASSWORDS {
+            let mut never = || unreachable!("a password was given");
+            let got = resolve_password(Some(password), &mut never);
+            assert_eq!(got.is_ok(), accepted, "resolve_password {password:?}");
+            if !accepted {
+                assert_eq!(got.unwrap_err().to_string(), "Password must be at least 3 characters.");
+            }
+            let mut ask = || password.to_owned();
+            assert_eq!(resolve_password(None, &mut ask).is_ok(), accepted, "prompted {password:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_opener_counts_utf8_bytes_for_the_password() {
+        for (password, accepted) in OPEN_PASSWORDS {
+            // An accepted password goes on to find the sender: port 1 on 127.0.0.1 refuses the connection.
+            let err = run_local(password, None, Some("127.0.0.1:1".into()), ExtractOpts::default(), &mut |_: &str| {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err == "Password must be at least 3 characters.", !accepted, "{password:?}: {err}");
+        }
+    }
+
+    // ── the name check on the first frame, and names shown to the user (task 160) ──
+
+    #[test]
+    fn the_first_frame_check_accepts_text_a_file_without_details_and_a_plain_name() {
+        let ok = |content_type: &str, details: Option<serde_json::Value>| {
+            vet_payload(content_type, details.as_ref(), "out", ExtractOpts::default()).is_ok()
+        };
+        assert!(ok("text", None));
+        assert!(ok("text", Some(serde_json::json!({"filename": "nul.txt"}))), "only a file has a name");
+        assert!(ok("file", None), "a file without details is printed, not saved");
+        assert!(ok("file", Some(serde_json::json!({"filename": "report.pdf", "mimeType": "application/pdf"}))));
+        assert!(ok("file", Some(serde_json::json!({"mimeType": "x"}))), "a missing name is saved as received_file");
+        assert!(ok("file", Some(serde_json::json!({"filename": ".hidden-file"}))), "a hidden FILE is fine");
+    }
+
+    #[test]
+    fn the_first_frame_check_refuses_what_the_save_refuses_with_the_same_reason() {
+        let cases = [
+            ("../x.txt", "text/plain", "\"..\" traversal"),
+            ("nul.txt", "text/plain", "reserved Windows device name"),
+            ("a\u{1b}b.txt", "text/plain", "control character"),
+            ("a:b.txt", "text/plain", "windows drive prefix"),
+            (".hidden.zip", crate::archive::FOLDER_MIME, "a folder whose name starts with a dot is refused"),
+            ("...zip", crate::archive::FOLDER_MIME, "the folder it would extract into is \"..\""),
+        ];
+        for (name, mime, reason) in cases {
+            let details = serde_json::json!({"filename": name, "mimeType": mime});
+            let refusal = vet_payload("file", Some(&details), "out", ExtractOpts::default()).unwrap_err();
+            assert_eq!(refusal.reason(), reason, "{name:?}");
+            let saved = save_received_file(b"x", name, mime, "no-such-out-dir", ExtractOpts::default()).unwrap_err();
+            assert_eq!(saved.to_string(), refusal.to_string(), "{name:?}: the save says what the first-frame check says");
+            assert!(saved.downcast_ref::<NameRefusal>().is_some());
+        }
+        // `--no-extract` skips only the folder rule, as in the save.
+        let details = serde_json::json!({"filename": ".hidden.zip", "mimeType": crate::archive::FOLDER_MIME});
+        let no_extract = ExtractOpts { no_extract: true, replace_delete: false, yes: false };
+        assert!(vet_payload("file", Some(&details), "out", no_extract).is_ok());
+    }
+
+    /// An output folder whose own name holds an ESC and a right-to-left override.
+    fn hostile_out() -> (tempfile::TempDir, String) {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("o\u{1b}[31mu\u{202e}t");
+        std::fs::create_dir(&out).unwrap();
+        let dir = out.to_str().unwrap().to_owned();
+        (root, dir)
+    }
+
+    const HOSTILE_SHOWN: &str = "o\\u{1b}[31mu\\u{202e}t";
+
+    /// Everything the logger and the display printed on this thread since the last call.
+    fn printed() -> String {
+        let mut lines = crate::commands::log::take_captured();
+        lines.extend(crate::commands::display::take_captured());
+        lines.join("\n")
+    }
+
+    fn assert_shown_escaped(text: &str) {
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'), "a raw control character reached the output: {text:?}");
+        assert!(text.contains(HOSTILE_SHOWN), "the name is shown escaped: {text}");
+    }
+
+    #[test]
+    fn the_saved_line_shows_the_path_escaped() {
+        let (_root, dir) = hostile_out();
+        let _ = printed();
+        save_received_file(b"x", "a.txt", "text/plain", &dir, ExtractOpts::default()).unwrap();
+        let text = printed();
+        assert!(text.contains("Saved: "), "{text}");
+        assert_shown_escaped(&text);
+    }
+
+    #[test]
+    fn the_saved_line_shows_a_received_name_with_a_bidirectional_override_escaped() {
+        // The portable rule refuses control characters but lets a right-to-left override through
+        // (it is not a control character): it must not reach the terminal either.
+        let a = arena();
+        let _ = printed();
+        save_received_file(b"x", "evil\u{202e}txt.exe", "text/plain", a.dir(), ExtractOpts::default()).unwrap();
+        let text = printed();
+        assert!(!text.contains('\u{202e}') && text.contains("evil\\u{202e}txt.exe"), "{text}");
+    }
+
+    fn zip_with_a_link_named(link: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("a.txt", options).unwrap();
+        writer.write_all(b"x").unwrap();
+        writer.add_symlink(link, "a.txt", options).unwrap();
+        writer.finish().unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn the_extracted_line_and_the_symlink_warning_show_names_escaped() {
+        let (_root, dir) = hostile_out();
+        let _ = printed();
+        let zip_bytes = zip_with_a_link_named("ln\u{202e}k");
+        save_received_file(&zip_bytes, "proj.zip", crate::archive::FOLDER_MIME, &dir, ExtractOpts::default()).unwrap();
+        let text = printed();
+        assert!(text.contains("Skipping symlink in archive: ln\\u{202e}k"), "{text}");
+        assert!(text.contains("Extracted into "), "{text}");
+        assert_shown_escaped(&text);
+    }
+
+    #[test]
+    fn the_archive_kept_message_shows_the_path_escaped() {
+        let (_root, dir) = hostile_out();
+        let err = save_received_file(b"not a zip", "proj.zip", crate::archive::FOLDER_MIME, &dir, ExtractOpts::default())
+            .unwrap_err()
+            .to_string();
+        // The first line is the archive error, which shows the user's own `-o` path as the
+        // file system gives it; the path of the kept archive (received name included) is escaped.
+        let kept = err.split("The received archive was kept at").nth(1).expect("the archive is named");
+        assert_shown_escaped(kept);
+    }
+
+    #[test]
+    fn the_write_refusal_shows_the_name_escaped() {
+        let a = arena();
+        let target = a.out.join("taken.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let err = write_new_file(&target, b"new", "t\u{1b}x\u{202e}.txt").unwrap_err().to_string();
+        assert!(!err.contains('\u{1b}') && !err.contains('\u{202e}') && err.contains("t\\u{1b}x\\u{202e}.txt"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    }
+
+    /// The behaviour is tested above (each message, with a hostile name); this keeps a new
+    /// message from slipping in unescaped: no production line of this file prints a path with
+    /// `.display()` or a name with `{:?}` or `{name}`, and the five messages use the helper.
+    #[test]
+    fn no_message_in_this_file_shows_a_path_or_a_name_without_the_helper() {
+        let code = production_half();
+        for raw in [".display()", "{name:?}", "{name}", "{filename}", "{filepath", "{path:?}"] {
+            assert_eq!(code.matches(raw).count(), 0, "`{raw}` in a production message: use escape_name / escape_path");
+        }
+        assert_eq!(code.matches("escape_path(").count(), 4, "Saved, the symlink warning, Extracted into and archive kept");
+        assert_eq!(code.matches("escape_name(").count(), 2, "the write refusal and the verbose metadata line");
+        assert_eq!(code.matches("NameRefusal::new(").count(), 1, "the refusal text is built by the one helper-using constructor");
+    }
+
+    #[test]
+    fn a_save_that_cannot_find_a_free_name_writes_nothing() {
+        let a = arena();
+        std::fs::write(a.out.join("a.txt"), b"original").unwrap();
+        for i in 1..=999 {
+            std::fs::write(a.out.join(format!("a ({i}).txt")), b"copy").unwrap();
+        }
+        let before = a.listing();
+        let err = save_received_file(b"new", "a.txt", "text/plain", a.dir(), ExtractOpts::default()).unwrap_err().to_string();
+        assert!(err.starts_with("Cannot save") && err.ends_with("Nothing was written."), "{err}");
+        assert_eq!(a.listing(), before, "nothing was created, nothing was overwritten");
+        assert_eq!(std::fs::read(a.out.join("a.txt")).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_zip_swapped_for_a_link_to_another_zip_while_it_is_extracted_is_not_the_archive_extracted() {
+        // Task 170: the archive is extracted from the bytes received, not reopened from the file
+        // just saved, so a program that can write in `-o` cannot substitute another zip for it.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let other = work.path().join("other.zip");
+        let src = work.path().join("evil");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("evil.txt"), b"theirs").unwrap();
+        crate::archive::pack(&src, &other).unwrap();
+        let a = arena();
+        let (zip, target) = (a.out.join("proj.zip"), other.clone());
+        let mut done = false;
+        let _hook = crate::safe_dir::on_race(move |op, _| {
+            if !done && op == "make_dir" {
+                done = true;
+                std::fs::remove_file(&zip).unwrap();
+                std::os::unix::fs::symlink(&target, &zip).unwrap();
+            }
+            Ok(())
+        });
+        save_received_file(&zip_bytes, "proj.zip", crate::archive::FOLDER_MIME, a.dir(), ExtractOpts::default()).unwrap();
+        assert!(a.out.join("proj/readme.txt").is_file() && !a.out.join("proj/evil.txt").exists());
+        assert!(other.is_file(), "the other zip is not removed: only the link was");
+        assert!(!a.out.join("proj.zip").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_zip_swapped_for_a_link_right_after_it_is_saved_is_not_the_archive_extracted() {
+        // Task 170: the swap happens before anything could open the saved file by path again.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let other = work.path().join("other.zip");
+        let src = work.path().join("evil");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("evil.txt"), b"theirs").unwrap();
+        crate::archive::pack(&src, &other).unwrap();
+        let a = arena();
+        let (zip, target) = (a.out.join("proj.zip"), other.clone());
+        let mut done = false;
+        let _hook = crate::safe_dir::on_race(move |op, _| {
+            if !done && op == "saved" {
+                done = true;
+                std::fs::remove_file(&zip).unwrap();
+                std::os::unix::fs::symlink(&target, &zip).unwrap();
+            }
+            Ok(())
+        });
+        save_received_file(&zip_bytes, "proj.zip", crate::archive::FOLDER_MIME, a.dir(), ExtractOpts::default()).unwrap();
+        assert!(a.out.join("proj/readme.txt").is_file() && !a.out.join("proj/evil.txt").exists());
+        assert!(other.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_name_given_to_a_sibling_after_the_extraction_is_not_pruned_instead() {
+        // `--replace-delete` prunes through the destination that was extracted into, not through
+        // its name: the swap happens at the last rename of the extraction, before the prune.
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let a = arena();
+        std::fs::create_dir_all(a.out.join("proj")).unwrap();
+        std::fs::write(a.out.join("proj/stale.txt"), b"stale").unwrap();
+        std::fs::create_dir_all(a.out.join("sibling")).unwrap();
+        std::fs::write(a.out.join("sibling/mine.txt"), b"mine").unwrap();
+        let (out, mut done) = (a.out.clone(), false);
+        let _hook = crate::safe_dir::on_race(move |op, shown| {
+            if !done && op == "rename" && shown.starts_with(out.join("proj")) {
+                done = true;
+                std::fs::rename(out.join("proj"), out.join("proj.moved")).unwrap();
+                std::fs::rename(out.join("sibling"), out.join("proj")).unwrap();
+            }
+            Ok(())
+        });
+        let opts = ExtractOpts { replace_delete: true, ..ExtractOpts::default() };
+        save_received_file(&zip_bytes, "proj.zip", crate::archive::FOLDER_MIME, a.dir(), opts).unwrap();
+        assert_eq!(std::fs::read(a.out.join("proj/mine.txt")).unwrap(), b"mine", "the sibling's file is not pruned");
+        assert!(!a.out.join("proj.moved/stale.txt").exists(), "the extracted folder was the one pruned");
+        assert!(a.out.join("proj.moved/readme.txt").is_file());
     }
 }

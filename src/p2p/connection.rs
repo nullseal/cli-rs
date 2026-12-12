@@ -3,12 +3,14 @@
 //! One peer's signaling lifecycle. Timers are injected: the machine emits
 //! `ArmRetryTimer` / `ArmReconnectDeadline` and is fed `RetryTimer` /
 //! `ReconnectDeadline` events. Mirrors the web `lib/p2p/connection-machine.ts`.
-// Live since task 013: drives the retry budget / backoff / Stopped+Expired across
-// all four CLI flows (share/get × online/local). This is the *complete* mirror of
-// the web `connection-machine.ts`, so a few events/actions (e.g. BothReady→BuildPc,
-// ArmReconnectDeadline) are exercised only by the unit tests below — the CLI feeds
-// the budget-relevant subset. Keep `allow(dead_code)` for those mirror-completeness
-// variants rather than diverging from the web model.
+// Live since task 013: drives the retry budget / backoff / Stopped+Expired of the
+// online CLI flows (share/get `--p2p`). It is the Rust twin of the web
+// `connection-machine.ts`'s retry-budget logic, not a complete mirror: it has no
+// `channelGone`, no remembered lock and no `lastError`, and none of the web's
+// `contentRejected`. The CLI feeds only Start, SocketUp, Joined, DcOpen,
+// TransferProgress, ManualRetry, RetryTimer and DcClosed; the other events and
+// actions (e.g. BothReady→BuildPc, ArmReconnectDeadline) are exercised by the unit
+// tests below only. `allow(dead_code)` stays for those variants.
 #![allow(dead_code)]
 
 #[derive(Debug, Clone)]
@@ -57,10 +59,7 @@ pub enum ConnPhase {
 }
 
 fn fatal(code: &str) -> bool {
-    matches!(
-        code,
-        "session_unavailable" | "session_deleted" | "evicted" | "invalid_payload"
-    )
+    crate::answers::classify_signal(code) != crate::answers::Signal::Recoverable
 }
 
 pub struct ConnectionMachine {
@@ -190,8 +189,8 @@ impl ConnectionMachine {
                 // SocketDown/DcClosed) so the attempt counter advances 1→2→3 and,
                 // if the peer never returns, reaches Stopped → manual retry. A fast
                 // reconnect clears it via BothReady/DcOpen and the budget resets on
-                // the next TransferProgress. (BUG-020: previously just set phase=
-                // Reconnecting and returned [] → counter frozen forever.)
+                // the next TransferProgress. (BUG-020: setting phase=
+                // Reconnecting and returning [] would freeze the counter for ever.)
                 self.schedule_retry()
             }
             ConnEvent::Error { code } => {
@@ -551,6 +550,15 @@ mod tests {
     }
 
     #[test]
+    fn the_locked_and_rate_limited_codes_and_an_ended_session_expire_the_machine() {
+        for code in ["session_locked", "rate_limited", "session_unavailable"] {
+            let mut m = ConnectionMachine::default();
+            to_transferring(&mut m);
+            assert_eq!(kinds(&m.handle(ConnEvent::Error { code: code.into() })), vec!["expired"], "{code}");
+        }
+    }
+
+    #[test]
     fn recoverable_error_retries() {
         let mut m = ConnectionMachine::default();
         to_transferring(&mut m);
@@ -695,5 +703,215 @@ mod tests {
         m.handle(ConnEvent::Joined { last_chunk_offset: 0, generation: 4 });
         assert_eq!(kinds(&m.handle(ConnEvent::ReconnectDeadline)), vec!["stopped"]);
         assert_eq!(m.phase(), ConnPhase::Stopped);
+    }
+
+    // ── Task 140: the branches the lifecycle tests above never reach ─────────
+
+    #[test]
+    fn a_fresh_machine_is_idle_with_a_budget_of_three_and_nothing_to_resume() {
+        let m = ConnectionMachine::default();
+        assert_eq!(m.phase(), ConnPhase::Idle);
+        assert_eq!(m.attempts(), 0);
+        assert_eq!(m.resume_point(), 0);
+    }
+
+    #[test]
+    fn a_socket_coming_up_with_no_join_pending_does_nothing() {
+        let mut m = ConnectionMachine::default();
+        assert_eq!(m.handle(ConnEvent::SocketUp), vec![], "never started: nothing to join");
+        assert_eq!(m.handle(ConnEvent::Start), vec![Dial]);
+        assert_eq!(m.handle(ConnEvent::SocketUp), vec![Join]);
+        assert_eq!(m.handle(ConnEvent::SocketUp), vec![], "the pending join was consumed");
+    }
+
+    #[test]
+    fn the_retry_delay_follows_the_backoff_list_and_stays_on_its_last_entry() {
+        let mut m = ConnectionMachine::new(5, vec![1000, 2000, 4000], 7_000);
+        to_transferring(&mut m);
+        let mut delays = Vec::new();
+        let mut cycle = |m: &mut ConnectionMachine, first: ConnEvent| {
+            let armed = m.handle(first);
+            delays.push(armed);
+            m.handle(ConnEvent::RetryTimer);
+        };
+        cycle(&mut m, ConnEvent::DcClosed);
+        for _ in 0..4 {
+            cycle(&mut m, ConnEvent::ReconnectDeadline);
+        }
+        assert_eq!(
+            delays,
+            vec![
+                vec![ArmRetryTimer { delay_ms: 1000 }],
+                vec![ArmRetryTimer { delay_ms: 2000 }],
+                vec![ArmRetryTimer { delay_ms: 4000 }],
+                vec![ArmRetryTimer { delay_ms: 4000 }],
+                vec![ArmRetryTimer { delay_ms: 4000 }],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reconnect_deadline_is_armed_with_the_configured_ice_timeout_once() {
+        let mut m = ConnectionMachine::new(3, vec![1000], 7_000);
+        to_transferring(&mut m);
+        m.handle(ConnEvent::DcClosed);
+        assert_eq!(m.handle(ConnEvent::RetryTimer), vec![Join, ArmReconnectDeadline { delay_ms: 7_000 }]);
+    }
+
+    #[test]
+    fn a_retry_timer_re_joins_when_the_socket_is_still_up_and_re_dials_when_it_is_down() {
+        let mut up = ConnectionMachine::default();
+        to_transferring(&mut up);
+        up.handle(ConnEvent::DcClosed);
+        assert_eq!(kinds(&up.handle(ConnEvent::RetryTimer)), vec!["join", "armReconnectDeadline"]);
+
+        let mut down = ConnectionMachine::default();
+        to_transferring(&mut down);
+        down.handle(ConnEvent::SocketDown);
+        assert_eq!(kinds(&down.handle(ConnEvent::RetryTimer)), vec!["dial", "armReconnectDeadline"]);
+        // The dial left a join pending: it fires when the socket comes up.
+        assert_eq!(down.handle(ConnEvent::SocketUp), vec![Join]);
+    }
+
+    #[test]
+    fn a_retry_timer_nobody_armed_or_one_that_fires_after_a_terminal_state_does_nothing() {
+        let mut idle = ConnectionMachine::default();
+        assert_eq!(idle.handle(ConnEvent::RetryTimer), vec![], "no timer was armed");
+
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        m.handle(ConnEvent::DcClosed); // timer armed
+        m.handle(ConnEvent::TransferComplete);
+        assert_eq!(m.handle(ConnEvent::RetryTimer), vec![], "completed: no re-dial");
+        assert_eq!(m.handle(ConnEvent::RetryTimer), vec![], "and the timer is spent");
+        assert_eq!(m.phase(), ConnPhase::Completed);
+    }
+
+    #[test]
+    fn a_reconnect_deadline_that_fires_after_completion_is_disarmed_and_does_nothing() {
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        m.handle(ConnEvent::DcClosed);
+        m.handle(ConnEvent::RetryTimer); // deadline armed
+        m.handle(ConnEvent::TransferComplete);
+        assert_eq!(m.handle(ConnEvent::ReconnectDeadline), vec![]);
+        assert_eq!(m.attempts(), 1, "no further attempt was counted");
+        assert_eq!(m.phase(), ConnPhase::Completed);
+    }
+
+    #[test]
+    fn a_reconnect_deadline_nobody_armed_does_nothing() {
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        assert_eq!(m.handle(ConnEvent::ReconnectDeadline), vec![]);
+        assert_eq!(m.attempts(), 0);
+    }
+
+    #[test]
+    fn a_manual_retry_re_joins_on_a_live_socket_and_re_dials_on_a_dead_one_and_restarts_the_budget() {
+        let mut live = ConnectionMachine::default();
+        to_transferring(&mut live);
+        exhaust_to_stopped(&mut live);
+        assert_eq!(
+            live.handle(ConnEvent::ManualRetry),
+            vec![Join, ArmReconnectDeadline { delay_ms: 10_000 }]
+        );
+        assert_eq!(live.attempts(), 0);
+        assert_eq!(live.phase(), ConnPhase::Reconnecting);
+
+        let mut dead = ConnectionMachine::default();
+        to_transferring(&mut dead);
+        dead.handle(ConnEvent::SocketDown);
+        assert_eq!(
+            dead.handle(ConnEvent::ManualRetry),
+            vec![Dial, ArmReconnectDeadline { delay_ms: 10_000 }]
+        );
+        assert_eq!(dead.handle(ConnEvent::SocketUp), vec![Join]);
+    }
+
+    #[test]
+    fn a_manual_retry_after_completion_does_nothing() {
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        m.handle(ConnEvent::TransferComplete);
+        assert_eq!(m.handle(ConnEvent::ManualRetry), vec![]);
+        assert_eq!(m.phase(), ConnPhase::Completed);
+    }
+
+    #[test]
+    fn both_ready_while_stopped_gives_the_budget_back_and_builds_the_connection() {
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        assert_eq!(kinds(&exhaust_to_stopped(&mut m)), vec!["stopped"]);
+        assert_eq!(m.handle(ConnEvent::BothReady { generation: 8 }), vec![BuildPc { resume_from: 0 }]);
+        assert_eq!(m.attempts(), 0);
+        assert_eq!(m.phase(), ConnPhase::Negotiating);
+        // A fresh failure starts the climb from 1 again.
+        m.handle(ConnEvent::DcClosed);
+        assert_eq!(m.attempts(), 1);
+    }
+
+    #[test]
+    fn the_resume_point_only_ever_moves_forward() {
+        let mut m = ConnectionMachine::default();
+        m.handle(ConnEvent::Start);
+        m.handle(ConnEvent::SocketUp);
+        m.handle(ConnEvent::Joined { last_chunk_offset: 50, generation: 1 });
+        assert_eq!(m.resume_point(), 50);
+        m.handle(ConnEvent::Joined { last_chunk_offset: 10, generation: 2 });
+        assert_eq!(m.resume_point(), 50, "a lower offset from the server is ignored");
+        m.handle(ConnEvent::Joined { last_chunk_offset: 50, generation: 3 });
+        assert_eq!(m.resume_point(), 50);
+        m.handle(ConnEvent::Joined { last_chunk_offset: 51, generation: 4 });
+        assert_eq!(m.handle(ConnEvent::BothReady { generation: 4 }), vec![BuildPc { resume_from: 51 }]);
+    }
+
+    #[test]
+    fn every_fatal_signal_code_expires_the_machine_and_every_other_one_only_retries() {
+        for code in ["session_deleted", "evicted", "invalid_payload", "session_locked", "rate_limited", "session_unavailable"] {
+            let mut m = ConnectionMachine::default();
+            to_transferring(&mut m);
+            assert_eq!(m.handle(ConnEvent::Error { code: code.into() }), vec![Expired], "{code}");
+            assert_eq!(m.phase(), ConnPhase::Expired, "{code}");
+        }
+        for code in ["peer_timeout", "negotiation_timeout", "transfer_stalled", "invalid_state", "unknown", ""] {
+            let mut m = ConnectionMachine::default();
+            to_transferring(&mut m);
+            assert_eq!(m.handle(ConnEvent::Error { code: code.into() }), vec![ArmRetryTimer { delay_ms: 1000 }], "{code}");
+            assert_eq!(m.attempts(), 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn pins_todays_behaviour_the_fourth_failure_stops_and_a_failure_while_stopped_reports_stopped_again() {
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        assert_eq!(kinds(&exhaust_to_stopped(&mut m)), vec!["stopped"]);
+        assert_eq!(m.attempts(), 4, "one past the budget of three");
+        // Pinned as it is today: Stopped is not terminal, so another failure keeps counting.
+        assert_eq!(m.handle(ConnEvent::DcClosed), vec![Stopped]);
+        assert_eq!(m.attempts(), 5);
+        assert_eq!(m.phase(), ConnPhase::Stopped);
+    }
+
+    #[test]
+    fn a_manual_retry_disarms_the_armed_retry_timer_so_a_late_timer_event_does_nothing() {
+        let mut m = ConnectionMachine::default();
+        to_transferring(&mut m);
+        assert_eq!(kinds(&m.handle(ConnEvent::DcClosed)), vec!["armRetryTimer"], "the data channel closed: a retry timer is armed");
+        assert_eq!(kinds(&m.handle(ConnEvent::ManualRetry)), vec!["join", "armReconnectDeadline"], "the user retries at once");
+        // The timer that was armed before the manual retry fires late: it must find nothing armed.
+        assert_eq!(m.handle(ConnEvent::RetryTimer), vec![]);
+        assert_eq!(m.attempts(), 0, "the manual retry restarted the count and the late timer did not move it");
+    }
+
+    #[test]
+    fn pins_todays_behaviour_an_empty_backoff_list_panics_on_the_first_retry() {
+        // `backoff_ms.len() - 1` / `backoff_ms[idx]` have no guard. The only callers
+        // pass a non-empty list; recorded, not fixed.
+        let mut m = ConnectionMachine::new(3, vec![], 10_000);
+        to_transferring(&mut m);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.handle(ConnEvent::DcClosed)));
+        assert!(outcome.is_err());
     }
 }

@@ -6,6 +6,25 @@ use serde_json::{json, Value};
 use crate::events::P2PEvents;
 use crate::transport::ControlTransport;
 
+// ── Role ──────────────────────────────────────────────────────────────────────
+
+/// Which side of a transfer is speaking, as `p2p:complete` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Sender,
+    Recipient,
+}
+
+impl Role {
+    /// The wire spelling core and the web use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Sender => "sender",
+            Role::Recipient => "recipient",
+        }
+    }
+}
+
 // ── P2PControl ────────────────────────────────────────────────────────────────
 
 /// High-level P2P control handle.
@@ -24,11 +43,19 @@ impl<T: ControlTransport> P2PControl<T> {
 
     // ── Emit API ──────────────────────────────────────────────────────────────
 
-    pub fn join(&self, session_id: &str, role: &str) -> Result<()> {
-        self.transport.emit("p2p:join", &json!({
+    /// Join a session room. `proof` is the password proof a gated session
+    /// requires from both roles (task 095); it is put in the payload only when
+    /// given, so a `--local` join and a legacy session carry exactly the
+    /// original two fields.
+    pub fn join(&self, session_id: &str, role: &str, proof: Option<&str>) -> Result<()> {
+        let mut payload = json!({
             "sessionId": session_id,
             "role": role,
-        }))
+        });
+        if let Some(proof) = proof {
+            payload["proof"] = json!(proof);
+        }
+        self.transport.emit("p2p:join", &payload)
     }
 
     pub fn offer(&self, sdp: &Value) -> Result<()> {
@@ -47,17 +74,27 @@ impl<T: ControlTransport> P2PControl<T> {
         self.transport.emit("p2p:metadata", metadata)
     }
 
-    pub fn progress(&self, chunk_index: u64, total_chunks: usize) -> Result<()> {
+    /// Tell core data is still arriving, so its stall timer stays alive and a
+    /// session moves from negotiating to transferring (task 153). The payload is
+    /// `{role}` and nothing else, as the web recipient sends it (task 102): core
+    /// uses the event's arrival, no reader needs a count, and a total would give
+    /// the content size. `Role` and the absence of any other parameter keep it so.
+    pub fn progress(&self, role: Role) -> Result<()> {
         self.transport.emit("p2p:progress", &json!({
-            "chunkIndex": chunk_index,
-            "totalChunks": total_chunks,
+            "role": role.as_str(),
         }))
     }
 
-    pub fn complete(&self, role: &str, checksum: &str) -> Result<()> {
+    /// Tell the peer this side is done. The payload is `{role}` and nothing
+    /// else: `Role` has two variants, so unlike a `&str` it cannot carry a
+    /// digest or a size, and the method has no other parameter (task 103).
+    /// This holds for `complete` only; `offer`, `answer`, `ice`, `metadata`
+    /// and the raw transport accept any value. Core is untrusted and anything
+    /// derived from the content would leak it; integrity is checked locally by
+    /// the recipient.
+    pub fn complete(&self, role: Role) -> Result<()> {
         self.transport.emit("p2p:complete", &json!({
-            "role": role,
-            "checksum": checksum,
+            "role": role.as_str(),
         }))
     }
 
@@ -125,13 +162,30 @@ mod tests {
         let (_senders, events) = events::create_channels();
         let ctrl = P2PControl::new(mock, events);
 
-        ctrl.join("sess1", "sender").unwrap();
+        ctrl.join("sess1", "sender", None).unwrap();
 
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "p2p:join");
         assert_eq!(recorded[0].1["sessionId"], "sess1");
         assert_eq!(recorded[0].1["role"], "sender");
+        // Without a proof (a `--local` join) the key is absent, not null.
+        assert!(recorded[0].1.as_object().unwrap().get("proof").is_none());
+    }
+
+    #[test]
+    fn join_with_a_proof_puts_it_in_the_payload() {
+        let (mock, calls) = MockTransport::new();
+        let (_senders, events) = events::create_channels();
+        let ctrl = P2PControl::new(mock, events);
+
+        ctrl.join("k7m9xq", "recipient", Some("abc123proof")).unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded[0].0, "p2p:join");
+        assert_eq!(recorded[0].1["sessionId"], "k7m9xq");
+        assert_eq!(recorded[0].1["role"], "recipient");
+        assert_eq!(recorded[0].1["proof"], "abc123proof");
     }
 
     #[test]
@@ -189,31 +243,34 @@ mod tests {
     }
 
     #[test]
-    fn progress_emits_camel_case_keys() {
+    fn progress_emits_the_role_and_nothing_else() {
         let (mock, calls) = MockTransport::new();
         let (_senders, events) = events::create_channels();
         let ctrl = P2PControl::new(mock, events);
 
-        ctrl.progress(5, 100).unwrap();
+        ctrl.progress(Role::Recipient).unwrap();
+        ctrl.progress(Role::Sender).unwrap();
 
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded[0].0, "p2p:progress");
-        assert_eq!(recorded[0].1["chunkIndex"], 5);
-        assert_eq!(recorded[0].1["totalChunks"], 100);
+        assert_eq!(recorded[0], ("p2p:progress".to_owned(), json!({"role": "recipient"})));
+        assert_eq!(recorded[1], ("p2p:progress".to_owned(), json!({"role": "sender"})));
     }
 
     #[test]
-    fn complete_emits_role_and_checksum() {
+    fn complete_emits_the_role_and_nothing_else() {
         let (mock, calls) = MockTransport::new();
         let (_senders, events) = events::create_channels();
         let ctrl = P2PControl::new(mock, events);
 
-        ctrl.complete("sender", "sha256abc").unwrap();
+        ctrl.complete(Role::Sender).unwrap();
+        ctrl.complete(Role::Recipient).unwrap();
 
         let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "exactly one emit per call");
         assert_eq!(recorded[0].0, "p2p:complete");
-        assert_eq!(recorded[0].1["role"], "sender");
-        assert_eq!(recorded[0].1["checksum"], "sha256abc");
+        assert_eq!(recorded[0].1, json!({"role": "sender"}));
+        assert_eq!(recorded[1].0, "p2p:complete");
+        assert_eq!(recorded[1].1, json!({"role": "recipient"}));
     }
 
     #[test]

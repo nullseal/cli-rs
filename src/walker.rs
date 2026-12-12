@@ -431,4 +431,240 @@ mod tests {
             "a malformed pattern must not exclude anything or abort the walk"
         );
     }
+
+    // ── Task 140: refusals, pattern semantics, ordering and modes ────────────
+
+    /// The full error chain of a failed walk (empty for a successful one).
+    fn err_text(result: Result<WalkSummary>) -> String {
+        match result {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    fn write_all(root: &Path, files: &[(&str, &str)]) {
+        for (rel, body) in files {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_successful_walk_has_no_error_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(err_text(walk(tmp.path(), &[])), "");
+    }
+
+    #[test]
+    fn a_missing_root_or_a_root_that_is_a_file_fails_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope");
+        let text = err_text(walk(&missing, &[]));
+        assert!(text.starts_with(&format!("cannot read directory \"{}\"", missing.display())), "{text}");
+
+        let file = tmp.path().join("plain.txt");
+        fs::write(&file, b"x").unwrap();
+        let text = err_text(walk(&file, &[]));
+        assert!(text.starts_with(&format!("cannot read directory \"{}\"", file.display())), "{text}");
+    }
+
+    #[test]
+    fn a_pattern_the_matcher_rejects_in_the_ignore_file_names_the_file_and_the_pattern() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[(IGNORE_FILE_NAME, "*.log\n[z-a]\n"), ("a.txt", "x")]);
+        let text = err_text(walk(&root, &[]));
+        let file = root.join(IGNORE_FILE_NAME);
+        assert!(text.starts_with(&format!("invalid pattern in \"{}\"", file.display())), "{text}");
+        assert!(text.contains("invalid range"), "{text}");
+    }
+
+    #[test]
+    fn a_pattern_the_matcher_rejects_in_an_exclude_names_that_pattern() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("a.txt", "x")]);
+        for bad in ["{a", "a}", "[z-a]", "a/\\"] {
+            let text = err_text(walk(&root, &["fine.txt".to_string(), bad.to_string()]));
+            assert!(text.starts_with(&format!("invalid --exclude pattern \"{bad}\"")), "{bad}: {text}");
+        }
+    }
+
+    #[test]
+    fn an_ignore_file_that_is_a_directory_is_not_read_and_is_listed_like_any_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[(".nullsealignore/inner.txt", "x"), ("a.txt", "x")]);
+        let summary = walk(&root, &[]).unwrap();
+        assert_eq!(rel_paths(&summary), vec![".nullsealignore", ".nullsealignore/inner.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn only_the_ignore_file_at_the_root_governs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("sub/.nullsealignore", "*.txt\n"), ("sub/a.txt", "x"), ("b.txt", "x")]);
+        let summary = walk(&root, &[]).unwrap();
+        assert_eq!(file_paths(&summary), vec!["b.txt", "sub/.nullsealignore", "sub/a.txt"]);
+    }
+
+    #[test]
+    fn gitignore_syntax_anchors_dir_only_patterns_and_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(
+            &root,
+            &[
+                (
+                    IGNORE_FILE_NAME,
+                    "# a comment\n\n/build\nlogs/\n\\#hash.txt\n**/tmp\ndeep/**/gone.txt\n*.bak\n!keep.bak\n",
+                ),
+                ("build/out.bin", "x"),
+                ("sub/build/out.bin", "x"),
+                ("logs", "a FILE named logs is not a directory"),
+                ("sub/logs/x.log", "x"),
+                ("#hash.txt", "x"),
+                ("a/tmp/x", "x"),
+                ("deep/a/b/gone.txt", "x"),
+                ("deep/a/b/stays.txt", "x"),
+                ("old.bak", "x"),
+                ("keep.bak", "x"),
+            ],
+        );
+        let summary = walk(&root, &[]).unwrap();
+        assert_eq!(
+            file_paths(&summary),
+            vec![
+                ".nullsealignore",
+                "deep/a/b/stays.txt",
+                "keep.bak",
+                "logs",
+                "sub/build/out.bin",
+            ],
+            "/build only at the root; logs/ only a directory; #hash escaped; **/tmp, deep/**/gone.txt and *.bak applied, !keep.bak re-included"
+        );
+    }
+
+    #[test]
+    fn a_negation_cannot_re_include_a_file_inside_an_excluded_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[(IGNORE_FILE_NAME, "build/\n!build/keep.txt\n"), ("build/keep.txt", "x"), ("a.txt", "x")]);
+        let summary = walk(&root, &[]).unwrap();
+        assert_eq!(file_paths(&summary), vec![".nullsealignore", "a.txt"]);
+    }
+
+    #[test]
+    fn an_exclude_negation_after_the_file_re_includes_what_the_file_excluded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        build_workspace(&root, "*.log\n");
+        let summary = walk(&root, &["!keep.log".to_string()]).unwrap();
+        assert_eq!(
+            file_paths(&summary).into_iter().filter(|p| p.ends_with(".log")).collect::<Vec<_>>(),
+            vec!["keep.log"]
+        );
+    }
+
+    #[test]
+    fn entries_are_in_byte_order_so_a_directory_precedes_its_children_but_siblings_can_split_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("a/x", "x"), ("a-b", "x"), ("a.txt", "x"), ("B", "x"), ("a b", "x")]);
+        let summary = walk(&root, &[]).unwrap();
+        // ' ' < '-' < '.' < '/' < uppercase < lowercase in bytes; "a/x" follows "a.txt".
+        assert_eq!(rel_paths(&summary), vec!["B", "a", "a b", "a-b", "a.txt", "a/x"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_directory_is_listed_as_a_symlink_never_entered_and_a_broken_one_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("real/inside.txt", "x")]);
+        std::os::unix::fs::symlink(root.join("real"), root.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("broken")).unwrap();
+        let summary = walk(&root, &[]).unwrap();
+        assert_eq!(rel_paths(&summary), vec!["real", "real/inside.txt"]);
+        assert_eq!(summary.skipped_symlinks, vec!["broken".to_string(), "dirlink".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skipped_symlinks_are_in_byte_order_so_a_dash_link_precedes_a_link_inside_the_directory_a() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("a/inside.txt", "x"), ("target.txt", "y")]);
+        std::os::unix::fs::symlink(root.join("target.txt"), root.join("a/link")).unwrap();
+        std::os::unix::fs::symlink(root.join("target.txt"), root.join("a-link")).unwrap();
+        let summary = walk(&root, &[]).unwrap();
+        // '-' (0x2d) sorts before '/' (0x2f), though the walk enters the directory "a" first.
+        assert_eq!(summary.skipped_symlinks, vec!["a-link".to_string(), "a/link".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_excluded_symlink_is_dropped_silently_and_not_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("a.txt", "x")]);
+        std::os::unix::fs::symlink("/etc/hostname", root.join("quiet-link")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", root.join("loud-link")).unwrap();
+        let summary = walk(&root, &["quiet-link".to_string()]).unwrap();
+        assert_eq!(summary.skipped_symlinks, vec!["loud-link".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_plain_permission_bits_travel_and_directories_keep_theirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("suid.sh", "x"), ("sub/f", "x")]);
+        fs::set_permissions(root.join("suid.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o750)).unwrap();
+        let summary = walk(&root, &[]).unwrap();
+        let mode_of_entry = |rel: &str| summary.entries.iter().find(|e| e.rel_path == rel).unwrap().mode;
+        assert_eq!(mode_of_entry("suid.sh"), 0o755, "the setuid bit is stripped");
+        assert_eq!(mode_of_entry("sub"), 0o750);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subdirectory_aborts_the_whole_walk_naming_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("locked/x", "x"), ("a.txt", "x")]);
+        let locked = root.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root ignores the bits: then the walk succeeds, which is the other half of the assertion.
+        let privileged = fs::read_dir(&locked).is_ok();
+        let text = err_text(walk(&root, &[]));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(text.is_empty(), privileged, "{text}");
+        assert_eq!(text.starts_with(&format!("cannot read directory \"{}\"", locked.display())), !privileged, "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_inspected_aborts_the_whole_walk_naming_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        write_all(&root, &[("listonly/x", "x")]);
+        let listonly = root.join("listonly");
+        // Readable (so its entries can be listed) but not searchable (so they cannot be stat-ed).
+        fs::set_permissions(&listonly, fs::Permissions::from_mode(0o444)).unwrap();
+        let privileged = fs::symlink_metadata(listonly.join("x")).is_ok();
+        let text = err_text(walk(&root, &[]));
+        fs::set_permissions(&listonly, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(text.is_empty(), privileged, "{text}");
+        assert_eq!(
+            text.starts_with(&format!("cannot stat \"{}\"", listonly.join("x").display())),
+            !privileged,
+            "{text}"
+        );
+    }
 }

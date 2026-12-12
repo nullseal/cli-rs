@@ -44,6 +44,31 @@ pub struct P2PEvents {
     pub error: mpsc::UnboundedReceiver<String>,
 }
 
+impl P2PEvents {
+    /// Receivers no event ever reaches (their senders are dropped): lets a test
+    /// of a caller build a `P2PControl` over its own recording transport.
+    pub fn detached() -> P2PEvents {
+        create_channels().1
+    }
+
+    /// Stop queueing `p2p:progress`: a side that never reads it (the sender, to
+    /// which core relays the recipient's throttled progress) would otherwise
+    /// grow an unbounded queue for the length of a transfer. Later events of
+    /// that name are dropped by the router, as for any closed channel.
+    pub fn ignore_progress(&mut self) {
+        self.progress.close();
+    }
+
+    /// Stop queueing `p2p:ice` for a sync: the sync wires read only the DataChannel and
+    /// core's watch, so candidates core relays after the channel opens (the router queues
+    /// every one, without bound) would pile up for the whole sync. Close the queue, then
+    /// drain what is already in it; later candidates are dropped by the router.
+    pub fn ignore_ice(&mut self) {
+        self.ice.close();
+        while self.ice.try_recv().is_ok() {}
+    }
+}
+
 /// Senders for routing inbound events to the typed channels.
 pub(crate) struct EventSenders {
     pub joined: mpsc::UnboundedSender<Value>,
@@ -273,6 +298,40 @@ mod tests {
         let payload = json!({"contentType": "file"});
         route_event(&senders, EV_METADATA, payload.clone());
         assert_eq!(events.metadata.try_recv().unwrap(), payload);
+    }
+
+    #[test]
+    fn an_ignored_progress_event_is_not_queued_while_the_others_still_are() {
+        let (senders, mut events) = create_channels();
+        route_event(&senders, EV_PROGRESS, serde_json::json!({"role": "recipient"}));
+        assert!(events.progress.try_recv().is_ok(), "queued before it is ignored");
+        events.ignore_progress();
+        route_event(&senders, EV_PROGRESS, serde_json::json!({"role": "recipient"}));
+        assert!(events.progress.try_recv().is_err(), "dropped once ignored");
+        assert!(senders.progress.is_closed());
+        route_event(&senders, EV_COMPLETE, serde_json::json!({"role": "recipient"}));
+        assert!(events.complete.try_recv().is_ok(), "other events are unaffected");
+    }
+
+    #[test]
+    fn an_ignored_ice_event_is_not_queued_and_the_sender_is_closed_while_the_others_still_are() {
+        let (senders, mut events) = create_channels();
+        route_event(&senders, EV_ICE, serde_json::json!({"candidate": "a"}));
+        assert!(events.ice.try_recv().is_ok(), "queued before it is ignored");
+        route_event(&senders, EV_ICE, serde_json::json!({"candidate": "queued-then-drained"}));
+        events.ignore_ice();
+        assert!(events.ice.try_recv().is_err(), "what was already queued is drained");
+        route_event(&senders, EV_ICE, serde_json::json!({"candidate": "b"}));
+        assert!(events.ice.try_recv().is_err(), "dropped once ignored");
+        assert!(senders.ice.is_closed());
+        route_event(&senders, EV_COMPLETE, serde_json::json!({"role": "recipient"}));
+        assert!(events.complete.try_recv().is_ok(), "other events are unaffected");
+    }
+
+    #[test]
+    fn detached_receivers_see_nothing_and_are_closed() {
+        let mut events = P2PEvents::detached();
+        assert!(events.progress.try_recv().is_err());
     }
 
     #[test]

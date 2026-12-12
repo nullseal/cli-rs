@@ -5,62 +5,6 @@ use std::time::Duration;
 const SERVICE_TYPE: &str = "_nullseal._tcp.local.";
 const INSTANCE_NAME: &str = "nullseal-share";
 
-/// Broadcast a share URL on the local network via mDNS.
-/// Returns a guard that unregisters the service when dropped.
-pub fn broadcast(share_url: &str) -> Result<BroadcastGuard> {
-    let mdns = ServiceDaemon::new()?;
-
-    let host = format!("nullseal-{}.local.", std::process::id());
-    let info = ServiceInfo::new(
-        SERVICE_TYPE,
-        INSTANCE_NAME,
-        &host,
-        "",
-        0,
-        [("url", share_url)].as_slice(),
-    )?;
-
-    mdns.register(info)?;
-    crate::commands::log::step("Broadcasting on local network…");
-
-    Ok(BroadcastGuard { mdns })
-}
-
-/// Discover a nullseal share on the local network via mDNS.
-/// Waits up to `timeout` for a broadcast, returns the share URL.
-#[allow(dead_code)]
-pub fn discover(timeout: Duration) -> Result<String> {
-    let mdns = ServiceDaemon::new()?;
-    let receiver = mdns.browse(SERVICE_TYPE)?;
-
-    crate::commands::log::step("Searching for shares on local network…");
-
-    let deadline = std::time::Instant::now() + timeout;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            mdns.shutdown().ok();
-            bail!("No share found on local network (timed out after {}s).", timeout.as_secs());
-        }
-
-        match receiver.recv_timeout(remaining) {
-            Ok(ServiceEvent::ServiceResolved(info)) => {
-                if let Some(url) = info.get_property_val_str("url") {
-                    crate::commands::log::step_glyph("✓", &format!(
-                        "Found share from {}",
-                        info.get_hostname().trim_end_matches('.')
-                    ));
-                    mdns.shutdown().ok();
-                    return Ok(url.to_owned());
-                }
-            }
-            Ok(_) => continue,
-            Err(_) => continue,
-        }
-    }
-}
-
 pub struct BroadcastGuard {
     mdns: ServiceDaemon,
 }
@@ -80,8 +24,8 @@ pub fn broadcast_addr(ip: &str, port: u16) -> Result<BroadcastGuard> {
         SERVICE_TYPE,
         INSTANCE_NAME,
         &host,
-        "",
-        0,
+        ip,
+        port,
         [("ip", ip), ("port", &port.to_string())].as_slice(),
     )?;
 
@@ -123,5 +67,19 @@ pub fn discover_addr(timeout: Duration) -> Result<String> {
             Ok(_) => continue,
             Err(_) => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Task 261: an announcement must carry the real address and port, or no
+    /// browser can resolve the service and `get --local` waits out its timeout.
+    #[test]
+    fn broadcast_addr_is_found_by_discover_addr() {
+        let _guard = broadcast_addr("127.0.0.1", 45261).expect("broadcast");
+        let found = discover_addr(Duration::from_secs(10)).expect("discover");
+        assert_eq!(found, "127.0.0.1:45261");
     }
 }

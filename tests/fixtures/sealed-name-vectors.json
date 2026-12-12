@@ -1,0 +1,65 @@
+{
+  "note": "Task 165 envelope vectors. Fixed salt and IV are for tests only. Made by the leader with node:crypto (scratchpad lead-165/vectors.mjs), independent of the web and CLI code.",
+  "password": "testpassword",
+  "iterations": 250000,
+  "saltB64": "AAECAwQFBgcICQoLDA0ODw==",
+  "ivB64": "AAECAwQFBgcICQoL",
+  "cases": {
+    "file": {
+      "header": {
+        "contentType": "file",
+        "filename": "báo cáo.txt",
+        "mimeType": "text/plain"
+      },
+      "headerJson": "{\"contentType\":\"file\",\"filename\":\"báo cáo.txt\",\"mimeType\":\"text/plain\"}",
+      "headerBytes": 73,
+      "bodyHex": "63726f737320636f6d706174",
+      "plaintextHex": "4e53483100497b22636f6e74656e7454797065223a2266696c65222c2266696c656e616d65223a2262c3a16f2063c3a16f2e747874222c226d696d6554797065223a22746578742f706c61696e227d63726f737320636f6d706174",
+      "encryptedPayloadB64": "999z+5WyMlT2gwLe2Z/ot4TwDLCphMSW9dXKfsJUQUcRe1b0ZFH6gAeDpOCMsxQPFLIfe9lVhgsl2jzT/cdExY5oxt0OCEjo1axCKYMApkbJWKtgU9puIO/hhsVsGO9LOjACcZ5yL8pBGMM="
+    },
+    "folder": {
+      "header": {
+        "contentType": "file",
+        "filename": "photos.zip",
+        "mimeType": "application/x-nullseal-folder"
+      },
+      "headerJson": "{\"contentType\":\"file\",\"filename\":\"photos.zip\",\"mimeType\":\"application/x-nullseal-folder\"}",
+      "headerBytes": 89,
+      "bodyHex": "504b0506000000000000000000000000000000000000",
+      "plaintextHex": "4e53483100597b22636f6e74656e7454797065223a2266696c65222c2266696c656e616d65223a2270686f746f732e7a6970222c226d696d6554797065223a226170706c69636174696f6e2f782d6e756c6c7365616c2d666f6c646572227d504b0506000000000000000000000000000000000000",
+      "encryptedPayloadB64": "999z+5WiMlT2gwLe2Z/ot4TwDLCphMSW9dXKfsJUQUcRe1b0ZFH6gBUoavvDo/nUEuxJL48aw0Qt5yjGzJwOgs0ilMUCE12zzK9Nb5UPtVDXW6t2EtUsK/Dslny6oFAJBd1urwU6LXONf2PUQV+6W5/UW5TfUK/DJDzyUbxUCWr54t3Lsg=="
+    },
+    "text": {
+      "header": {
+        "contentType": "text"
+      },
+      "headerJson": "{\"contentType\":\"text\"}",
+      "headerBytes": 22,
+      "bodyHex": "78696e206368c3a06f",
+      "plaintextHex": "4e53483100167b22636f6e74656e7454797065223a2274657874227d78696e206368c3a06f",
+      "encryptedPayloadB64": "999z+5XtMlT2gwLe2Z/ot4TwDLCphNaa4cTKL5hbRgsXffQ5bv5XvUIGnWwkjFR6T1uBN5k="
+    },
+    "password": {
+      "header": {
+        "contentType": "password"
+      },
+      "headerJson": "{\"contentType\":\"password\"}",
+      "headerBytes": 26,
+      "bodyHex": "68756e74657232",
+      "plaintextHex": "4e534831001a7b22636f6e74656e7454797065223a2270617373776f7264227d68756e74657232",
+      "encryptedPayloadB64": "999z+5XhMlT2gwLe2Z/ot4TwDLCphNKe6sOfPZJWClYcYFntZAHy9bzKo4dUJPgnj9TvvnIAeg=="
+    },
+    "emptyFile": {
+      "header": {
+        "contentType": "file",
+        "filename": "empty.bin",
+        "mimeType": "application/octet-stream"
+      },
+      "headerJson": "{\"contentType\":\"file\",\"filename\":\"empty.bin\",\"mimeType\":\"application/octet-stream\"}",
+      "headerBytes": 83,
+      "bodyHex": "",
+      "plaintextHex": "4e53483100537b22636f6e74656e7454797065223a2266696c65222c2266696c656e616d65223a22656d7074792e62696e222c226d696d6554797065223a226170706c69636174696f6e2f6f637465742d73747265616d227d",
+      "encryptedPayloadB64": "999z+5WoMlT2gwLe2Z/ot4TwDLCphMSW9dXKfsJUQUcRe1b0ZFH6gAAtdfvV/rXHFb5HIcAex0wcyiHTi4QWwdwiiMAIEUiuyq4ML45WvlGWRKxhFthsb+L6KxcjoV9KorPZ0POQzngi"
+    }
+  }
+}

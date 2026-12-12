@@ -5,7 +5,7 @@
 //! candidate is added to the `Rtc` up-front (host + loopback in
 //! [`super::build_rtc_inner`], relay + srflx in [`super::setup_turn`]) and then
 //! travels to the peer inside the SDP offer/answer. That makes two failure
-//! modes indistinguishable from the old logs:
+//! modes indistinguishable without these lines:
 //!
 //! 1. **Nothing was gathered** — e.g. a local security agent prevented the UDP
 //!    socket from producing a usable candidate, or relay-only mode ran without a
@@ -18,11 +18,21 @@
 //! rode out in the SDP, and which pair (if any) won. Everything is emitted
 //! through `commands::log::event`, i.e. `--verbose` only.
 //!
+//! A third failure mode was added by task 075: **candidates that were exchanged
+//! but can never carry a packet.** A `127.0.0.1` candidate advertised to a
+//! *remote* peer is the case that bit us — the relay's kernel refused to forward
+//! to it (`udp send: Operation not permitted`) and the CLI said nothing, so the
+//! diagnosis had to come from the operator's coturn log. [`format_send_failure`]
+//! and [`describe_turn_error`] give the client its own view of that: the UDP
+//! sends the OS refused, and the error responses the relay sent back.
+//!
 //! The parsing/formatting half is pure and unit-tested; only the `log_*`
 //! functions touch the logger.
 
 use std::net::SocketAddr;
 
+use nullseal_turn::attr::Attribute;
+use nullseal_turn::message::{self, Class, Method};
 use serde_json::Value;
 
 /// One ICE candidate reduced to the three fields worth logging.
@@ -134,6 +144,58 @@ pub fn no_candidates_in_sdp(which: &str) -> String {
         "ICE candidates sent: NONE — the SDP {which} carries no candidate lines, \
          so the peer has no address to connect to."
     )
+}
+
+// ── Candidate- and relay-level failures (task 075) ───────────────────────────
+
+/// One line for a UDP send the OS refused.
+///
+/// This is the client-side mirror of the relay's own
+/// `ERROR: udp send: Operation not permitted`: whatever the reason — an
+/// unroutable candidate address, a blocked interface, a refused destination —
+/// packets aimed at `destination` are not leaving this host, so any candidate
+/// pair that depends on them is dead.
+///
+/// `route` says how we tried to reach the peer: `"direct"` for a host/srflx
+/// candidate, or `"via TURN relay, peer <addr>"` when the datagram was a Send
+/// indication addressed to the relay.
+pub fn format_send_failure(route: &str, destination: SocketAddr, err: &std::io::Error) -> String {
+    format!(
+        "ICE send FAILED ({route}) to {destination}: {err} — packets for this \
+         candidate are not leaving this host."
+    )
+}
+
+/// Render the one line worth logging for a **TURN error response**.
+///
+/// The event loop already ignores every non-`Data` packet from the relay as a
+/// "control response"; among those are the relay's refusals — `403 Forbidden IP`
+/// for a peer address it will not serve, `438 Stale Nonce` for an allocation
+/// that has silently died. Those are exactly the relay-level failures we could
+/// not see from the client.
+///
+/// Returns `None` for anything that is not a decodable STUN **error** response,
+/// so an ordinary success response never produces a scary line.
+pub fn describe_turn_error(packet: &[u8]) -> Option<String> {
+    let msg = message::decode(packet)?;
+    if msg.class != Class::Error {
+        return None;
+    }
+    let method = Method::from_code(msg.method)
+        .map(|m| format!("{m:?}"))
+        .unwrap_or_else(|| format!("method 0x{:03x}", msg.method));
+    let detail = msg
+        .attrs
+        .iter()
+        .find_map(|a| match a {
+            Attribute::ErrorCode { code, reason } => Some(format!("{code} {reason}")),
+            _ => None,
+        })
+        .unwrap_or_else(|| "no ERROR-CODE attribute".to_string());
+    Some(format!(
+        "TURN {method} error response from the relay: {detail} — the relay \
+         refused this request, so a relayed candidate pair may not work."
+    ))
 }
 
 // ── Logging (verbose only) ───────────────────────────────────────────────────
@@ -287,6 +349,65 @@ mod tests {
             ),
             "ICE selected pair: local host udp 192.168.1.5:52341 \u{2194} remote host udp 192.168.1.7:49812",
         );
+    }
+
+    #[test]
+    fn send_failure_names_the_route_destination_and_os_error() {
+        // The client-side mirror of coturn's "udp send: Operation not permitted".
+        let err = std::io::Error::from_raw_os_error(1); // EPERM
+        let line = format_send_failure(
+            "via TURN relay, peer 127.0.0.1:54321",
+            "198.51.100.7:3478".parse().unwrap(),
+            &err,
+        );
+        assert!(line.contains("ICE send FAILED"));
+        assert!(line.contains("via TURN relay, peer 127.0.0.1:54321"));
+        assert!(line.contains("198.51.100.7:3478"));
+        assert!(line.to_lowercase().contains("not permitted"));
+
+        let direct = format_send_failure(
+            "direct",
+            "192.168.1.7:49812".parse().unwrap(),
+            &std::io::Error::from_raw_os_error(65), // EHOSTUNREACH
+        );
+        assert!(direct.contains("(direct)"));
+        assert!(direct.contains("192.168.1.7:49812"));
+    }
+
+    /// Build a real TURN error response so the decoder is exercised, not mocked.
+    fn turn_error_response(method: Method, code: u16, reason: &str) -> Vec<u8> {
+        let mut b = message::MessageBuilder::new(method, Class::Error, [7u8; 12]);
+        b.add_raw_attr(0x0009, &nullseal_turn::attr::encode_error_code(code, reason));
+        b.build_raw()
+    }
+
+    #[test]
+    fn turn_error_response_is_described_with_code_and_reason() {
+        // 403 Forbidden IP is exactly what a relay answers for a peer address it
+        // refuses to serve — a failure otherwise visible only server-side.
+        let line = describe_turn_error(&turn_error_response(
+            Method::CreatePermission,
+            403,
+            "Forbidden IP",
+        ))
+        .expect("an error-class response must be described");
+        assert!(line.contains("CreatePermission"), "{line}");
+        assert!(line.contains("403"), "{line}");
+        assert!(line.contains("Forbidden IP"), "{line}");
+
+        let stale = describe_turn_error(&turn_error_response(Method::Refresh, 438, "Stale Nonce"))
+            .unwrap();
+        assert!(stale.contains("Refresh") && stale.contains("438"), "{stale}");
+    }
+
+    #[test]
+    fn non_error_turn_traffic_produces_no_failure_line() {
+        // A success response and non-STUN bytes must NOT be reported as failures —
+        // a diagnostic that cries wolf is worse than none.
+        let ok = message::MessageBuilder::new(Method::Refresh, Class::Success, [7u8; 12]).build_raw();
+        assert!(describe_turn_error(&ok).is_none());
+        assert!(describe_turn_error(b"not a stun message at all").is_none());
+        assert!(describe_turn_error(&[]).is_none());
     }
 
     #[test]

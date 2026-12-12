@@ -301,9 +301,9 @@ pub fn build_create_permission(
 
 /// Generate a random 12-byte transaction ID.
 fn generate_txn_id() -> [u8; 12] {
-    use rand::RngCore;
+    use rand::TryRng;
     let mut id = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut id);
+    rand::rngs::SysRng.try_fill_bytes(&mut id).expect("the operating system's random source failed");
     id
 }
 

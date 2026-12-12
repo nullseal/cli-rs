@@ -1,0 +1,707 @@
+{
+  "note": "Task 188 ID vectors for binding an upload share to its ID: the alphabet, canonical forms, bytes to ID, length by lifetime and proposal acceptance; made by make-vectors.mjs, independent of every component.",
+  "alphabet": "0123456789abcdefghjkmnpqrstvwxyz",
+  "shareIdLengths": [
+    8,
+    9,
+    10,
+    12
+  ],
+  "sessionCodeLength": 6,
+  "marginMs": 3600000,
+  "canonical": [
+    {
+      "typed": "k7m29xqp",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "K7M29XQP",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "K7M2-9XQP",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "  k7m2 9xqp\t",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "k7m2\n9xqp",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "k7m2 9xqp",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "H7KO-M2NL",
+      "canonical": "h7k0m2n1",
+      "kind": "share"
+    },
+    {
+      "typed": "IiLlOo012",
+      "canonical": "111100012",
+      "kind": "share"
+    },
+    {
+      "typed": "k7m29xqp4o",
+      "canonical": "k7m29xqp40",
+      "kind": "share"
+    },
+    {
+      "typed": "K7M2 9XQP 4TNO",
+      "canonical": "k7m29xqp4tn0",
+      "kind": "share"
+    },
+    {
+      "typed": "o-i-l-o-i-l",
+      "canonical": "011011",
+      "kind": "session"
+    },
+    {
+      "typed": "K7M9XQ",
+      "canonical": "k7m9xq",
+      "kind": "session"
+    },
+    {
+      "typed": "k7m9xu",
+      "canonical": "k7m9xu",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xo",
+      "canonical": "k7m29xo",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xqp4to",
+      "canonical": "k7m29xqp4to",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xqp4tnao",
+      "canonical": "k7m29xqp4tnao",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xqu",
+      "canonical": "k7m29xqu",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m2_9xqp",
+      "canonical": "k7m2_9xqp",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xqp!",
+      "canonical": "k7m29xqp!",
+      "kind": "none"
+    },
+    {
+      "typed": "",
+      "canonical": "",
+      "kind": "none"
+    },
+    {
+      "typed": "   ",
+      "canonical": "",
+      "kind": "none"
+    },
+    {
+      "typed": "--------",
+      "canonical": "",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m2i9xq",
+      "canonical": "k7m219xq",
+      "kind": "share"
+    },
+    {
+      "typed": "K7M29XQPIL",
+      "canonical": "k7m29xqp11",
+      "kind": "share"
+    },
+    {
+      "typed": "k7m2-9xqp-4tIL",
+      "canonical": "k7m29xqp4t11",
+      "kind": "share"
+    },
+    {
+      "typed": "k7m29xqp\r\n",
+      "canonical": "k7m29xqp",
+      "kind": "share"
+    },
+    {
+      "typed": "k7m29xi",
+      "canonical": "k7m29xi",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xl",
+      "canonical": "k7m29xl",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xqp4ti",
+      "canonical": "k7m29xqp4ti",
+      "kind": "none"
+    },
+    {
+      "typed": "k7m29xqp4tnal",
+      "canonical": "k7m29xqp4tnal",
+      "kind": "none"
+    }
+  ],
+  "fromBytes": [
+    {
+      "bytesHex": "0001020304050607",
+      "id": "01234567"
+    },
+    {
+      "bytesHex": "18191a1b1c1d1e1f",
+      "id": "rstvwxyz"
+    },
+    {
+      "bytesHex": "203f407f80bfe0ff",
+      "id": "0z0z0z0z"
+    },
+    {
+      "bytesHex": "0a2b4c6d8eafd0f112",
+      "id": "abcdefghj"
+    },
+    {
+      "bytesHex": "131415161718191a1b1c",
+      "id": "kmnpqrstvw"
+    },
+    {
+      "bytesHex": "fffefdfcfbfaf9f8f7f6f5f4",
+      "id": "zyxwvtsrqpnm"
+    }
+  ],
+  "lengthByLifetime": [
+    {
+      "label": "1 ms",
+      "lifetimeMs": 1,
+      "required": 8,
+      "proposed": 8
+    },
+    {
+      "label": "1 hour",
+      "lifetimeMs": 3600000,
+      "required": 8,
+      "proposed": 8
+    },
+    {
+      "label": "7 days",
+      "lifetimeMs": 604800000,
+      "required": 8,
+      "proposed": 8
+    },
+    {
+      "label": "511 hours",
+      "lifetimeMs": 1839600000,
+      "required": 8,
+      "proposed": 8
+    },
+    {
+      "label": "511 hours and 1 ms",
+      "lifetimeMs": 1839600001,
+      "required": 8,
+      "proposed": 9
+    },
+    {
+      "label": "512 hours",
+      "lifetimeMs": 1843200000,
+      "required": 8,
+      "proposed": 9
+    },
+    {
+      "label": "512 hours and 1 ms",
+      "lifetimeMs": 1843200001,
+      "required": 9,
+      "proposed": 9
+    },
+    {
+      "label": "16,383 hours",
+      "lifetimeMs": 58978800000,
+      "required": 9,
+      "proposed": 9
+    },
+    {
+      "label": "16,383 hours and 1 ms",
+      "lifetimeMs": 58978800001,
+      "required": 9,
+      "proposed": 10
+    },
+    {
+      "label": "16,384 hours",
+      "lifetimeMs": 58982400000,
+      "required": 9,
+      "proposed": 10
+    },
+    {
+      "label": "16,384 hours and 1 ms",
+      "lifetimeMs": 58982400001,
+      "required": 10,
+      "proposed": 10
+    },
+    {
+      "label": "365 days",
+      "lifetimeMs": 31536000000,
+      "required": 9,
+      "proposed": 9
+    },
+    {
+      "label": "never",
+      "lifetimeMs": null,
+      "required": 12,
+      "proposed": 12
+    }
+  ],
+  "proposals": [
+    {
+      "label": "8 for 7 days",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqp",
+      "accepted": true
+    },
+    {
+      "label": "9 for 7 days",
+      "lifetimeMs": 604800000,
+      "shareId": "h7k9m2np4",
+      "accepted": true
+    },
+    {
+      "label": "10 for 7 days",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqp4t",
+      "accepted": true
+    },
+    {
+      "label": "12 for 7 days",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqp4tna",
+      "accepted": true
+    },
+    {
+      "label": "8 at 512 hours",
+      "lifetimeMs": 1843200000,
+      "shareId": "k7m29xqp",
+      "accepted": true
+    },
+    {
+      "label": "8 at 512 hours and 1 ms",
+      "lifetimeMs": 1843200001,
+      "shareId": "k7m29xqp",
+      "accepted": false
+    },
+    {
+      "label": "9 at 512 hours and 1 ms",
+      "lifetimeMs": 1843200001,
+      "shareId": "h7k9m2np4",
+      "accepted": true
+    },
+    {
+      "label": "9 at 16,384 hours and 1 ms",
+      "lifetimeMs": 58982400001,
+      "shareId": "h7k9m2np4",
+      "accepted": false
+    },
+    {
+      "label": "10 at 16,384 hours and 1 ms",
+      "lifetimeMs": 58982400001,
+      "shareId": "k7m29xqp4t",
+      "accepted": true
+    },
+    {
+      "label": "8 for never",
+      "lifetimeMs": null,
+      "shareId": "k7m29xqp",
+      "accepted": false
+    },
+    {
+      "label": "10 for never",
+      "lifetimeMs": null,
+      "shareId": "k7m29xqp4t",
+      "accepted": false
+    },
+    {
+      "label": "12 for never",
+      "lifetimeMs": null,
+      "shareId": "k7m29xqp4tna",
+      "accepted": true
+    },
+    {
+      "label": "6 characters",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29x",
+      "accepted": false
+    },
+    {
+      "label": "7 characters",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xq",
+      "accepted": false
+    },
+    {
+      "label": "11 characters",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqp4tn",
+      "accepted": false
+    },
+    {
+      "label": "13 characters",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqp4tnaq",
+      "accepted": false
+    },
+    {
+      "label": "upper case",
+      "lifetimeMs": 604800000,
+      "shareId": "K7M29XQP",
+      "accepted": false
+    },
+    {
+      "label": "a dash",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m2-9xqp",
+      "accepted": false
+    },
+    {
+      "label": "a leading space",
+      "lifetimeMs": 604800000,
+      "shareId": " k7m29xqp",
+      "accepted": false
+    },
+    {
+      "label": "letter i",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqi",
+      "accepted": false
+    },
+    {
+      "label": "letter l",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xql",
+      "accepted": false
+    },
+    {
+      "label": "letter o",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqo",
+      "accepted": false
+    },
+    {
+      "label": "letter u",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqu",
+      "accepted": false
+    },
+    {
+      "label": "the route config",
+      "lifetimeMs": 604800000,
+      "shareId": "config",
+      "accepted": false
+    },
+    {
+      "label": "the route manage",
+      "lifetimeMs": 604800000,
+      "shareId": "manage",
+      "accepted": false
+    },
+    {
+      "label": "empty",
+      "lifetimeMs": 604800000,
+      "shareId": "",
+      "accepted": false
+    },
+    {
+      "label": "a number",
+      "lifetimeMs": 604800000,
+      "shareId": 12345678,
+      "accepted": false
+    },
+    {
+      "label": "null",
+      "lifetimeMs": 604800000,
+      "shareId": null,
+      "accepted": false
+    },
+    {
+      "label": "true",
+      "lifetimeMs": 604800000,
+      "shareId": true,
+      "accepted": false
+    },
+    {
+      "label": "an array",
+      "lifetimeMs": 604800000,
+      "shareId": [
+        "k7m29xqp"
+      ],
+      "accepted": false
+    },
+    {
+      "label": "an object",
+      "lifetimeMs": 604800000,
+      "shareId": {
+        "id": "k7m29xqp"
+      },
+      "accepted": false
+    },
+    {
+      "label": "absent",
+      "lifetimeMs": 604800000,
+      "accepted": false
+    },
+    {
+      "label": "a trailing newline",
+      "lifetimeMs": 604800000,
+      "shareId": "k7m29xqp\n",
+      "accepted": false
+    },
+    {
+      "label": "a Kelvin sign",
+      "lifetimeMs": 604800000,
+      "shareId": "K7m29xqp",
+      "accepted": false
+    }
+  ],
+  "ownerCodes": [
+    {
+      "ownerCode": "k7m29xqp@q4x9z0secret",
+      "sealedId": "k7m29xqp"
+    },
+    {
+      "ownerCode": "k7m29xqp4tna@q4x9z0secret",
+      "sealedId": "k7m29xqp4tna"
+    },
+    {
+      "ownerCode": "K7M2-9XQP@q4x9z0secret",
+      "sealedId": "k7m29xqp"
+    },
+    {
+      "ownerCode": "h7ko m2nl@q4x9z0secret",
+      "sealedId": "h7k0m2n1"
+    },
+    {
+      "ownerCode": "k7m29xqp4tna@abc@def",
+      "sealedId": "k7m29xqp4tna"
+    },
+    {
+      "ownerCode": "k7m29xqp",
+      "sealedId": null
+    },
+    {
+      "ownerCode": "@q4x9z0secret",
+      "sealedId": null
+    },
+    {
+      "ownerCode": "k7m29xq@q4x9z0secret",
+      "sealedId": null
+    },
+    {
+      "ownerCode": "k7m29xqu@q4x9z0secret",
+      "sealedId": null
+    },
+    {
+      "ownerCode": "k7m9xq@q4x9z0secret",
+      "sealedId": null
+    }
+  ],
+  "createAnswers": [
+    {
+      "label": "honest",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": "https://site.test/s/k7m29xqp"
+    },
+    {
+      "label": "another shareId",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "h7k9m2np",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "shareId upper case",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "K7M29XQP",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "shareId missing",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "ownerCode of another share",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "h7k9m2np@q4x9z0secret",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "ownerCode with a longer ID",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp4@q4x9z0secret",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "ownerCode with no secret",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "ownerCode with a second @",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@a@b",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "ownerCode missing",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "shareUrl": "https://site.test/s/k7m29xqp"
+      },
+      "idsAccepted": false,
+      "link": null
+    },
+    {
+      "label": "shareUrl names an older share before a query",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/h7k9m2np?/s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": "https://site.test/s/k7m29xqp"
+    },
+    {
+      "label": "shareUrl names an older share before a fragment",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/h7k9m2np#/s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": "https://site.test/s/k7m29xqp"
+    },
+    {
+      "label": "shareUrl names an older share",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test/s/h7k9m2np"
+      },
+      "idsAccepted": true,
+      "link": "https://site.test/s/k7m29xqp"
+    },
+    {
+      "label": "shareUrl with a port",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "http://localhost:3000/s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": "http://localhost:3000/s/k7m29xqp"
+    },
+    {
+      "label": "shareUrl with user info",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "https://site.test@other.test/s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": "https://other.test/s/k7m29xqp"
+    },
+    {
+      "label": "shareUrl not http",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "javascript:alert(1)//s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": null
+    },
+    {
+      "label": "shareUrl relative",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret",
+        "shareUrl": "/s/k7m29xqp"
+      },
+      "idsAccepted": true,
+      "link": null
+    },
+    {
+      "label": "shareUrl missing",
+      "proposal": "k7m29xqp",
+      "answer": {
+        "shareId": "k7m29xqp",
+        "ownerCode": "k7m29xqp@q4x9z0secret"
+      },
+      "idsAccepted": true,
+      "link": null
+    }
+  ]
+}

@@ -99,144 +99,219 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn boxed_section(title: &str, rows: &[(&str, &str)], width: usize) {
+/// The lines of one boxed section (kept apart from printing so the exact box
+/// can be asserted in tests).
+fn boxed_section_lines<V: AsRef<str>>(title: &str, rows: &[(&str, V)], width: usize) -> Vec<String> {
     let inner = width - 2;
-    eprintln!("  {BOX_TL}{}{BOX_TR}", hline(inner));
+    let mut lines = vec![format!("  {BOX_TL}{}{BOX_TR}", hline(inner))];
     // title — account for emoji width
     let title_w = display_width(title);
     let pad = inner.saturating_sub(title_w + 1);
-    eprintln!("  {BOX_V} {BOLD}{title}{RESET}{}{BOX_V}", " ".repeat(pad));
-    eprintln!("  {BOX_V}{}{BOX_V}", hline(inner));
+    lines.push(format!("  {BOX_V} {BOLD}{title}{RESET}{}{BOX_V}", " ".repeat(pad)));
+    lines.push(format!("  {BOX_V}{}{BOX_V}", hline(inner)));
     // rows
     for (label, value) in rows {
+        let value = value.as_ref();
         let plain_value = strip_ansi(value);
         let visible_len = label.len() + 3 + display_width(&plain_value);
         let pad = inner.saturating_sub(visible_len);
-        eprintln!("  {BOX_V}  {DIM}{label}{RESET} {value}{}{BOX_V}", " ".repeat(pad));
+        lines.push(format!("  {BOX_V}  {DIM}{label}{RESET} {value}{}{BOX_V}", " ".repeat(pad)));
     }
-    eprintln!("  {BOX_BL}{}{BOX_BR}", hline(inner));
+    lines.push(format!("  {BOX_BL}{}{BOX_BR}", hline(inner)));
+    lines
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Everything `emit` wrote on this thread (tests only), so a flow test can
+    /// assert what the user was shown. A `current_thread` test runtime keeps a
+    /// flow and its assertions on one thread.
+    static CAPTURED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take (and clear) the lines `emit` captured on this thread.
+#[cfg(test)]
+pub fn take_captured() -> Vec<String> {
+    CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+/// Write one line to stderr — the single place this module prints a line.
+fn emit(line: &str) {
+    #[cfg(test)]
+    CAPTURED.with(|c| c.borrow_mut().push(line.to_owned()));
+    eprintln!("{line}");
+}
+
+fn emit_all(lines: &[String]) {
+    for line in lines {
+        emit(line);
+    }
+}
+
+/// Rows of the upload share box: an upload share ID is never written with a dash
+/// (task 119), so the ID, the link the CLI built from it (task 191), and the hint all carry it
+/// plain, `k7m9xq2p`. With no link (no site configured and no usable base in core's answer) the
+/// URL row is left out.
+fn server_share_rows(share_id: &str, share_url: Option<&str>) -> Vec<(&'static str, String)> {
+    // The ID is the one the CLI drew; the row and the hint print it plain all the same.
+    let share_id = crate::ids::plain_id(share_id);
+    let mut rows = vec![("ID:", share_id.clone())];
+    rows.extend(share_url.map(|url| ("URL:", url.to_owned())));
+    rows.push(("CLI:", format!("{CYAN}{}{RESET}", crate::ids::get_hint(&share_id))));
+    rows
+}
+
+/// Rows of the P2P / sync session box: a session code is never written with a
+/// dash either (task 119), so the ID line, the URL and the `get` hint carry it
+/// plain, `k7m9xq`.
+fn p2p_session_rows(session_id: &str, p2p_url: &str) -> Vec<(&'static str, String)> {
+    let session_id = crate::ids::plain_id(session_id);
+    vec![
+        ("ID:", session_id.clone()),
+        ("URL:", p2p_url.to_owned()),
+        ("CLI:", format!("{CYAN}{}{RESET}", crate::ids::get_hint(&session_id))),
+    ]
+}
+
+/// Every line `print_server_share_result` writes, in order.
+fn server_share_lines(share_id: &str, share_url: Option<&str>, owner_code: &str, manage_url: &str) -> Vec<String> {
+    let width = 60;
+    let mut lines = vec![
+        String::new(),
+        format!("  {GREEN}{BOLD}✓ Share created successfully{RESET}"),
+        String::new(),
+    ];
+    lines.extend(boxed_section_lines("Share", &server_share_rows(share_id, share_url), width));
+    lines.push(String::new());
+    lines.extend(boxed_section_lines(
+        "Owner",
+        &[("Code:", owner_code), ("Manage:", manage_url)],
+        width,
+    ));
+    if let Some(url) = share_url {
+        lines.push(String::new());
+        lines.extend(qr_lines(url));
+    }
+    lines
 }
 
 pub fn print_server_share_result(
     share_id: &str,
-    share_url: &str,
+    share_url: Option<&str>,
     owner_code: &str,
     manage_url: &str,
 ) {
-    let width = 60;
-    eprintln!();
-    eprintln!("  {GREEN}{BOLD}✓ Share created successfully{RESET}");
-    eprintln!();
+    emit_all(&server_share_lines(share_id, share_url, owner_code, manage_url));
+}
 
-    boxed_section(
-        "Share",
-        &[
-            ("ID:", share_id),
-            ("URL:", share_url),
-            ("CLI:", &format!("{CYAN}nullseal get s/{share_id}{RESET}")),
-        ],
-        width,
-    );
-
-    eprintln!();
-
-    boxed_section(
-        "Owner",
-        &[
-            ("Code:", owner_code),
-            ("Manage:", manage_url),
-        ],
-        width,
-    );
-
-    eprintln!();
-    print_qr(share_url);
+/// Every line `print_p2p_share_result` writes, in order.
+fn p2p_share_lines(session_id: &str, p2p_url: &str) -> Vec<String> {
+    let mut lines = vec![
+        String::new(),
+        format!("  {GREEN}{BOLD}✓ P2P session created{RESET}"),
+        String::new(),
+    ];
+    lines.extend(boxed_section_lines("P2P Session", &p2p_session_rows(session_id, p2p_url), 60));
+    lines.push(String::new());
+    lines.extend(qr_lines(p2p_url));
+    lines.push(String::new());
+    lines.push(format!("  {YELLOW}› Waiting for recipient…{RESET}"));
+    lines
 }
 
 pub fn print_p2p_share_result(session_id: &str, p2p_url: &str) {
-    eprintln!();
-    eprintln!("  {GREEN}{BOLD}✓ P2P session created{RESET}");
-    eprintln!();
+    emit_all(&p2p_share_lines(session_id, p2p_url));
+}
 
-    let width = 60;
-    boxed_section(
-        "P2P Session",
+fn local_share_lines(addr: &str) -> Vec<String> {
+    let mut lines = vec![
+        String::new(),
+        format!("  {GREEN}{BOLD}✓ Local share ready{RESET}"),
+        String::new(),
+    ];
+    lines.extend(boxed_section_lines(
+        "Local Transfer",
         &[
-            ("ID:", session_id),
-            ("URL:", p2p_url),
-            ("CLI:", &format!("{CYAN}nullseal get p2p/{session_id}{RESET}")),
+            ("Address:", addr.to_owned()),
+            ("CLI:", format!("{CYAN}nullseal get --local{RESET}")),
+            ("Direct:", format!("{CYAN}nullseal get --local -a {addr}{RESET}")),
         ],
-        width,
-    );
-
-    eprintln!();
-    print_qr(p2p_url);
-    eprintln!();
-    eprintln!("  {YELLOW}› Waiting for recipient…{RESET}");
+        60,
+    ));
+    lines.push(String::new());
+    lines.push(format!("  {YELLOW}› Waiting for recipient…{RESET}"));
+    lines
 }
 
 pub fn print_local_share_result(addr: &str) {
-    eprintln!();
-    eprintln!("  {GREEN}{BOLD}✓ Local share ready{RESET}");
-    eprintln!();
-
-    let width = 60;
-    boxed_section(
-        "Local Transfer",
-        &[
-            ("Address:", addr),
-            ("CLI:", &format!("{CYAN}nullseal get --local{RESET}")),
-            ("Direct:", &format!("{CYAN}nullseal get --local -a {addr}{RESET}")),
-        ],
-        width,
-    );
-
-    eprintln!();
-    eprintln!("  {YELLOW}› Waiting for recipient…{RESET}");
+    emit_all(&local_share_lines(addr));
 }
 
-fn print_qr(url: &str) {
-    eprintln!("  {DIM}QR Code:{RESET}");
-    // qr2term prints to stdout; we want it on stderr
-    // Use qr2term::generate_qr_string and print to stderr
+/// The QR block for `url`, on stderr's two-column indent. Empty QR text (a URL
+/// the encoder rejects) leaves just the caption.
+fn qr_lines(url: &str) -> Vec<String> {
+    let mut lines = vec![format!("  {DIM}QR Code:{RESET}")];
+    // qr2term prints to stdout; we want it on stderr, so take the string.
     if let Ok(qr_string) = qr2term::generate_qr_string(url) {
-        for line in qr_string.lines() {
-            eprintln!("  {line}");
-        }
+        lines.extend(qr_string.lines().map(|l| format!("  {l}")));
     }
+    lines
 }
 
 // ── Semantic status helpers ───────────────────────────────────────────────────
+
+/// The line `status` writes, or `None` in Pipe mode. `tty` picks the coloured tick.
+fn status_line(msg: &str, pipe: bool, tty: bool) -> Option<String> {
+    if pipe {
+        return None;
+    }
+    let margin = super::log::MARGIN;
+    Some(if tty {
+        format!("{margin}\x1b[1;32m✓\x1b[0m {msg}")
+    } else {
+        format!("{margin}✓ {msg}")
+    })
+}
 
 /// Print a success status message (a milestone). Routed through the leveled
 /// logger: shown in Normal + Verbose, suppressed in Pipe.
 ///
 /// Written at `log::MARGIN`, like every other human-facing line. (067)
 pub fn status(msg: &str) {
-    if super::log::is_pipe() {
-        return;
+    status_with(msg, super::log::is_pipe(), super::log::stderr_is_tty());
+}
+
+/// `status` with the mode decided by the caller.
+fn status_with(msg: &str, pipe: bool, tty: bool) {
+    if let Some(line) = status_line(msg, pipe, tty) {
+        emit(&line);
+    }
+}
+
+/// The line `warn` writes, or `None` in Pipe mode.
+fn warn_line(msg: &str, pipe: bool, tty: bool) -> Option<String> {
+    if pipe {
+        return None;
     }
     let margin = super::log::MARGIN;
-    if super::log::stderr_is_tty() {
-        eprintln!("{margin}\x1b[1;32m✓\x1b[0m {msg}");
+    Some(if tty {
+        format!("{margin}\x1b[1;33m⚠\x1b[0m {msg}")
     } else {
-        eprintln!("{margin}✓ {msg}");
-    }
+        format!("{margin}⚠ {msg}")
+    })
 }
 
 /// Print a warning message (a milestone). Suppressed in Pipe.
 ///
 /// Same margin as everything else — the bold-yellow `⚠` is the emphasis. (067)
-#[allow(dead_code)]
 pub fn warn(msg: &str) {
-    if super::log::is_pipe() {
-        return;
-    }
-    let margin = super::log::MARGIN;
-    if super::log::stderr_is_tty() {
-        eprintln!("{margin}\x1b[1;33m⚠\x1b[0m {msg}");
-    } else {
-        eprintln!("{margin}⚠ {msg}");
+    warn_with(msg, super::log::is_pipe(), super::log::stderr_is_tty());
+}
+
+/// `warn` with the mode decided by the caller.
+fn warn_with(msg: &str, pipe: bool, tty: bool) {
+    if let Some(line) = warn_line(msg, pipe, tty) {
+        emit(&line);
     }
 }
 
@@ -264,7 +339,12 @@ impl Spinner {
     /// In Pipe mode (or when stderr isn't a TTY) the animation is suppressed — a
     /// spinner is meaningless to a machine consumer and would corrupt piped logs.
     pub fn start(msg: &str) -> Self {
-        if super::log::is_pipe() || !super::log::stderr_is_tty() {
+        Self::start_if(!super::log::is_pipe() && super::log::stderr_is_tty(), msg)
+    }
+
+    /// `start`, with the decision whether to animate made by the caller.
+    fn start_if(animate: bool, msg: &str) -> Self {
+        if !animate {
             return Self { stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), handle: None };
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -327,6 +407,14 @@ mod tests {
     }
 
     #[test]
+    fn display_width_every_emoji_block_is_two_columns() {
+        // transport, supplemental pictographs, extended-A pictographs
+        for wide in ["🚀", "🤖", "🪐"] {
+            assert_eq!(display_width(wide), 2);
+        }
+    }
+
+    #[test]
     fn display_width_mixed() {
         assert_eq!(display_width("a📡b"), 4); // 1 + 2 + 1
     }
@@ -356,5 +444,243 @@ mod tests {
     #[test]
     fn hline_zero_is_empty() {
         assert_eq!(hline(0), "");
+    }
+
+    // ── Result boxes: no ID is written with a dash (tasks 095, 119) ──
+
+    /// Lines with the ANSI colour codes removed.
+    fn plain(lines: Vec<String>) -> Vec<String> {
+        lines.iter().map(|l| strip_ansi(l)).collect()
+    }
+
+    const BLANK: &str = "";
+    const TOP: &str = "  ┌──────────────────────────────────────────────────────────┐";
+    const RULE: &str = "  │──────────────────────────────────────────────────────────│";
+    const BOTTOM: &str = "  └──────────────────────────────────────────────────────────┘";
+
+    #[test]
+    fn no_upload_share_line_has_a_dash_in_its_id_for_any_length() {
+        for id in ["k7m9xq2p", "k7m9xq2pd", "k7m9xq2pdh", "k7m29xqp4tna", "abcdefghijklmno"] {
+            let out = plain(server_share_lines(id, Some(&format!("https://nullseal.com/s/{id}")), "oc@owner", "https://nullseal.com/manage"));
+            let share_box: Vec<&String> = out.iter().filter(|l| l.contains("ID:") || l.contains("URL:") || l.contains("CLI:")).collect();
+            assert_eq!(share_box.len(), 3);
+            for line in share_box {
+                assert!(!line.contains('-'), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn upload_share_output_shows_a_twelve_character_id_plain() {
+        let out = plain(server_share_lines(
+            "k7m29xqp4tna",
+            Some("https://nullseal.com/s/k7m29xqp4tna"),
+            "k7m29xqp4tna@owner",
+            "https://nullseal.com/manage",
+        ));
+        assert_eq!(
+            &out[..17],
+            [
+                BLANK,
+                "  ✓ Share created successfully",
+                BLANK,
+                TOP,
+                "  │ Share                                                    │",
+                RULE,
+                "  │  ID: k7m29xqp4tna                                        │",
+                "  │  URL: https://nullseal.com/s/k7m29xqp4tna                │",
+                "  │  CLI: nullseal get k7m29xqp4tna                          │",
+                BOTTOM,
+                BLANK,
+                TOP,
+                "  │ Owner                                                    │",
+                RULE,
+                "  │  Code: k7m29xqp4tna@owner                                │",
+                "  │  Manage: https://nullseal.com/manage                     │",
+                BOTTOM,
+            ]
+        );
+        assert_eq!(out[17], BLANK);
+        assert_eq!(out[18], "  QR Code:");
+        assert!(out.len() > 20, "the QR block follows");
+    }
+
+    #[test]
+    fn p2p_session_output_shows_a_six_character_id_plain() {
+        let out = plain(p2p_share_lines("k7m9xq", "https://nullseal.com/p2p/k7m9xq"));
+        assert_eq!(
+            &out[..9],
+            [
+                BLANK,
+                "  ✓ P2P session created",
+                BLANK,
+                TOP,
+                "  │ P2P Session                                              │",
+                RULE,
+                "  │  ID: k7m9xq                                              │",
+                "  │  URL: https://nullseal.com/p2p/k7m9xq                    │",
+                "  │  CLI: nullseal get k7m9xq                                │",
+            ]
+        );
+        assert_eq!(out[9], BOTTOM);
+        assert_eq!(out[10], BLANK);
+        assert_eq!(out[11], "  QR Code:");
+        assert_eq!(out[out.len() - 2], BLANK);
+        assert_eq!(out[out.len() - 1], "  › Waiting for recipient…");
+    }
+
+    #[test]
+    fn no_session_line_has_a_dash_in_its_id() {
+        let out = plain(p2p_share_lines("k7m9xq", "https://nullseal.com/p2p/k7m9xq"));
+        let id_lines: Vec<&String> = out.iter().filter(|l| l.contains("ID:") || l.contains("URL:") || l.contains("CLI:")).collect();
+        assert_eq!(id_lines.len(), 3);
+        for line in id_lines {
+            assert!(!line.contains('-'), "{line}");
+        }
+    }
+
+    #[test]
+    fn with_no_link_the_url_row_and_the_qr_code_are_left_out_and_the_id_owner_code_and_hint_still_print() {
+        let out = plain(server_share_lines("k7m29xqp", None, "k7m29xqp@secret", "https://nullseal.com/manage"));
+        let all = out.join("\n");
+        assert!(all.contains("ID: k7m29xqp") && all.contains("CLI: nullseal get k7m29xqp") && all.contains("Code: k7m29xqp@secret"), "{all}");
+        assert!(!all.contains("URL:") && !all.contains("QR Code"), "{all}");
+        let rows = server_share_rows("k7m29xqp", None);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["ID:", "CLI:"]);
+        let with = server_share_rows("k7m29xqp", Some("https://x/s/k7m29xqp"));
+        assert_eq!(with.iter().map(|r| r.0).collect::<Vec<_>>(), ["ID:", "URL:", "CLI:"]);
+    }
+
+    #[test]
+    fn a_dashed_id_field_from_a_server_is_printed_plain_in_the_row_and_the_hint() {
+        // H4: whatever core put in the `ID:` field, the CLI writes no dash.
+        let out = plain(server_share_lines("k7m2-9xqp-4tna", Some("https://x/s/k7m29xqp4tna"), "o", "m"));
+        assert!(out.contains(&"  │  ID: k7m29xqp4tna                                        │".to_owned()), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("CLI: nullseal get k7m29xqp4tna")), "{out:?}");
+        let rows = server_share_rows("K7M2 9XQP-4TNA", Some("u"));
+        assert_eq!(rows[0].1, "K7M29XQP4TNA");
+        assert_eq!(rows[2].1, format!("{CYAN}nullseal get K7M29XQP4TNA{RESET}"));
+
+        let out = plain(p2p_share_lines("k7m-9xq", "https://x/p2p/k7m9xq"));
+        assert!(out.iter().any(|l| l.contains("ID: k7m9xq ")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("CLI: nullseal get k7m9xq")), "{out:?}");
+        assert!(!out.iter().any(|l| l.contains("k7m-9xq")), "{out:?}");
+    }
+
+    #[test]
+    fn the_hint_row_is_coloured_cyan() {
+        let rows = p2p_session_rows("k7m9xq", "u");
+        assert_eq!(rows[2].1, format!("{CYAN}nullseal get k7m9xq{RESET}"));
+    }
+
+    #[test]
+    fn the_local_box_is_unchanged() {
+        let out = plain(local_share_lines("10.0.0.2:4000"));
+        assert_eq!(out[1], "  ✓ Local share ready");
+        assert_eq!(out[4], "  │ Local Transfer                                           │");
+        assert_eq!(out[6], "  │  Address: 10.0.0.2:4000                                  │");
+        assert_eq!(out[7], "  │  CLI: nullseal get --local                               │");
+        assert_eq!(out[8], "  │  Direct: nullseal get --local -a 10.0.0.2:4000           │");
+        assert_eq!(out[10], BLANK);
+        assert_eq!(out[11], "  › Waiting for recipient…");
+    }
+
+    #[test]
+    fn the_qr_block_has_a_caption_and_two_column_indented_rows() {
+        let out = qr_lines("https://nullseal.com/p2p/k7m9xq");
+        assert_eq!(strip_ansi(&out[0]), "  QR Code:");
+        assert!(out.len() > 5);
+        assert!(out[1..].iter().all(|l| l.starts_with("  ")));
+    }
+
+    #[test]
+    fn a_url_the_qr_encoder_rejects_leaves_only_the_caption() {
+        let out = qr_lines(&"x".repeat(5000));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn the_printers_write_exactly_the_lines_they_build() {
+        let _ = take_captured();
+        print_server_share_result("k7m29xqp4tna", Some("https://s/s/k7m29xqp4tna"), "o", "m");
+        assert_eq!(take_captured(), server_share_lines("k7m29xqp4tna", Some("https://s/s/k7m29xqp4tna"), "o", "m"));
+        print_p2p_share_result("k7m9xq", "https://s/p2p/k7m9xq");
+        assert_eq!(take_captured(), p2p_share_lines("k7m9xq", "https://s/p2p/k7m9xq"));
+        print_local_share_result("127.0.0.1:4000");
+        assert_eq!(take_captured(), local_share_lines("127.0.0.1:4000"));
+    }
+
+    // ── status and warn ──────────────────────────────────────────────────
+
+    #[test]
+    fn status_and_warn_lines_by_mode() {
+        assert_eq!(status_line("done", true, true), None);
+        assert_eq!(warn_line("careful", true, false), None);
+        assert_eq!(status_line("done", false, false).unwrap(), "  ✓ done");
+        assert_eq!(status_line("done", false, true).unwrap(), "  \x1b[1;32m✓\x1b[0m done");
+        assert_eq!(warn_line("careful", false, false).unwrap(), "  ⚠ careful");
+        assert_eq!(warn_line("careful", false, true).unwrap(), "  \x1b[1;33m⚠\x1b[0m careful");
+    }
+
+    #[test]
+    fn status_and_warn_write_nothing_in_pipe_mode() {
+        let _ = take_captured();
+        status_with("hidden", true, false);
+        warn_with("hidden", true, true);
+        assert_eq!(take_captured(), Vec::<String>::new());
+        status_with("shown", false, false);
+        warn_with("shown", false, true);
+        assert_eq!(take_captured(), ["  ✓ shown", "  \x1b[1;33m⚠\x1b[0m shown"]);
+    }
+
+    #[test]
+    fn the_public_status_and_warn_are_silent_under_pipe() {
+        // The wrappers pass the process-wide mode: under `--pipe` nothing is written.
+        let _exclusive = super::super::log::exclusive_mode();
+        super::super::log::init(super::super::log::Verbosity::Pipe);
+        let _ = take_captured();
+        status("hidden");
+        warn("hidden");
+        let written = take_captured();
+        super::super::log::init(super::super::log::Verbosity::Normal);
+        assert_eq!(written, Vec::<String>::new());
+    }
+
+    #[test]
+    fn status_and_warn_write_their_line_in_each_colour_mode() {
+        // Explicit modes: what the test runner's stderr is (a pipe or a terminal)
+        // must not matter.
+        let _ = take_captured();
+        status_with("synced", false, false);
+        warn_with("heads up", false, false);
+        status_with("synced", false, true);
+        warn_with("heads up", false, true);
+        assert_eq!(
+            take_captured(),
+            [
+                "  ✓ synced",
+                "  ⚠ heads up",
+                "  \x1b[1;32m✓\x1b[0m synced",
+                "  \x1b[1;33m⚠\x1b[0m heads up",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_spinner_that_does_not_animate_starts_no_thread() {
+        let spinner = Spinner::start_if(false, "working");
+        assert!(spinner.handle.is_none());
+        assert!(spinner.stop.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_animating_spinner_runs_a_thread_until_dropped() {
+        let spinner = Spinner::start_if(true, "working");
+        assert!(spinner.handle.is_some());
+        let stop = spinner.stop.clone();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!stop.load(std::sync::atomic::Ordering::Relaxed), "still spinning");
+        drop(spinner);
+        assert!(stop.load(std::sync::atomic::Ordering::Relaxed), "drop stops it");
     }
 }

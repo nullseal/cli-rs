@@ -1,6 +1,6 @@
 // Phase 7: str0m-based WebRTC DataChannel abstraction
 //
-// str0m 0.20 with apple-crypto feature — pure Rust, sans-I/O.
+// str0m 0.26 with the `openssl` feature (vendored OpenSSL, see Cargo.toml) — sans-I/O.
 //
 // Architecture: str0m is sans-I/O — the caller owns the UDP socket and
 // drives the state machine via rtc.poll_output() / rtc.handle_input().
@@ -14,7 +14,51 @@
 //   receiver.rs   — ReceiverPeer (accepts offer, receives data)
 
 mod event_loop;
+#[cfg(test)]
+pub(crate) use event_loop::test_mute;
+#[cfg(test)]
+pub(crate) use receiver::test_abandoned as test_abandoned_receiver;
+#[cfg(test)]
+pub(crate) use receiver::test_closed;
+#[cfg(test)]
+pub(crate) use sender::test_abandoned;
 pub mod ice_log;
+
+/// Test-only tap on the DataChannel (task 153 fix pass 2): every frame the
+/// event loops of this thread wrote to a channel, as the bytes handed to the
+/// transport. Nothing of it is compiled outside tests, so production behaviour
+/// is unchanged. A test calls [`dc_tap::start`] before a flow (the flow's
+/// peers run on the test's own thread) and [`dc_tap::take`] after it.
+#[cfg(test)]
+pub(crate) mod dc_tap {
+    use std::cell::RefCell;
+
+    /// One frame as written: `(is_binary, bytes)`.
+    pub(crate) type Frame = (bool, Vec<u8>);
+
+    thread_local! {
+        static FRAMES: RefCell<Option<Vec<Frame>>> = const { RefCell::new(None) };
+    }
+
+    /// Begin recording on this thread (drops anything recorded before).
+    pub(crate) fn start() {
+        FRAMES.with(|f| *f.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// Stop recording and return every frame written since [`start`].
+    pub(crate) fn take() -> Vec<Frame> {
+        FRAMES.with(|f| f.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// Called by the event loop for each frame the channel accepted.
+    pub(crate) fn record(binary: bool, bytes: &[u8]) {
+        FRAMES.with(|f| {
+            if let Some(frames) = f.borrow_mut().as_mut() {
+                frames.push((binary, bytes.to_vec()));
+            }
+        });
+    }
+}
 pub mod net;
 mod receiver;
 mod sender;
@@ -25,7 +69,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
 use anyhow::Result;
-use serde_json::Value;
 use str0m::{Candidate, Rtc};
 use tokio::net::UdpSocket;
 
@@ -36,18 +79,19 @@ use nullseal_turn::allocate::Credentials;
 
 pub use ice_log::CandidateInfo;
 pub use net::discover_local_ip;
-pub use net::receiver_bind_ip;
 pub use receiver::ReceiverPeer;
 pub use sender::SenderPeer;
 
 // ── Shared types ──────────────────────────────────────────────────────────────
 
+/// What the data path hands the event loop. Bounded by the sender's small command queue, which is
+/// the transfer's back-pressure. The peer's answer and ICE candidates are not here: they travel on
+/// their own queue (`event_loop::Signal`), so a full data queue can neither refuse nor delay them.
 pub(crate) enum LoopCmd {
-    AddIceCandidate(Value),
-    ApplyAnswer(Value),
     SendData(String),
-    SendBinary(Vec<u8>),
-    Close,
+    /// A binary DataChannel frame. Carries [`crate::crypto::Sealed`], not
+    /// `Vec<u8>`: nothing but password-derived ciphertext can be queued here.
+    SendBinary(crate::crypto::Sealed),
 }
 
 pub enum LoopEvent {
@@ -58,11 +102,52 @@ pub enum LoopEvent {
     Error(String),
 }
 
+// ── Session mode ──────────────────────────────────────────────────────────────
+
+/// Whether the peer on the other end **could** be on this same machine.
+///
+/// This is the one thing that decides if the extra `127.0.0.1` host candidate is
+/// worth advertising (see [`build_rtc_inner`]):
+///
+/// - [`SessionMode::Local`] — a peer that could be on this host or this LAN. A
+///   loopback candidate is genuinely pairable there. No product path uses it
+///   since task 128 (`--local` moved to TCP, no WebRTC); see the variant.
+/// - [`SessionMode::Online`] — server-signalled `--p2p` sessions. The peer is
+///   somewhere else on the internet, so our `127.0.0.1` can only ever resolve to
+///   **its own** loopback: a wasted candidate pair, and — with a TURN relay in
+///   the path — a request that the relay forward to `127.0.0.1`, which the relay
+///   host's kernel refuses (`udp send: Operation not permitted`, task 075).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Same machine / same LAN — advertise the loopback candidate.
+    ///
+    /// Not constructed by the product since task 128: single-payload `--local`
+    /// moved to TCP (`commands::local_tcp`) and `--sync --local` never used
+    /// WebRTC after task 062. The variant stays because dropping it would edit
+    /// `build_rtc_inner` and every `SessionMode` parameter the online `--p2p`
+    /// path runs through, which the owner asked not to touch; only the tests in
+    /// this module construct it.
+    #[allow(dead_code)]
+    Local,
+    /// Server-signalled remote peer — never advertise loopback.
+    Online,
+}
+
+impl SessionMode {
+    /// Only local-mode sessions advertise the extra loopback host candidate.
+    fn advertises_loopback(self) -> bool {
+        matches!(self, SessionMode::Local)
+    }
+}
+
 // ── Shared builder ────────────────────────────────────────────────────────────
 
 /// The loopback host candidate to additionally advertise so a peer on the SAME
 /// machine (a browser at 127.0.0.1, or the e2e/CI harness) can always pair.
 /// Returns `None` when `local_addr` is already loopback (nothing to add).
+///
+/// Purely an address computation — whether it is *advertised* is
+/// [`SessionMode`]'s call, made in [`build_rtc_inner`].
 fn loopback_candidate_addr(local_addr: SocketAddr) -> Option<SocketAddr> {
     let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
     if local_addr.ip() == lo {
@@ -83,17 +168,24 @@ fn add_and_record(rtc: &mut Rtc, candidate: Candidate, gathered: &mut Vec<Candid
 
 /// Build the `Rtc` **and** the list of local candidates advertised on it.
 /// The list is what `ice_log::log_gathered` reports at `--verbose`.
-fn build_rtc(local_addr: SocketAddr) -> Result<(Rtc, Vec<CandidateInfo>)> {
-    build_rtc_inner(local_addr, false)
+fn build_rtc(local_addr: SocketAddr, mode: SessionMode) -> Result<(Rtc, Vec<CandidateInfo>)> {
+    build_rtc_inner(local_addr, false, mode)
 }
 
-fn build_rtc_relay_only(local_addr: SocketAddr) -> Result<(Rtc, Vec<CandidateInfo>)> {
-    build_rtc_inner(local_addr, true)
+/// Relay-only variant: no host candidates at all, so `mode` never changes what
+/// is gathered here. It is still taken so every construction site has to state
+/// which kind of session it is building.
+fn build_rtc_relay_only(
+    local_addr: SocketAddr,
+    mode: SessionMode,
+) -> Result<(Rtc, Vec<CandidateInfo>)> {
+    build_rtc_inner(local_addr, true, mode)
 }
 
 fn build_rtc_inner(
     local_addr: SocketAddr,
     relay_only: bool,
+    mode: SessionMode,
 ) -> Result<(Rtc, Vec<CandidateInfo>)> {
     let mut rtc = Rtc::new(Instant::now());
     let mut gathered = Vec::new();
@@ -103,9 +195,15 @@ fn build_rtc_inner(
             .map_err(|e| anyhow::anyhow!("failed to create host candidate: {e}"))?;
         add_and_record(&mut rtc, candidate, &mut gathered);
 
-        if let Some(lo) = loopback_candidate_addr(local_addr) {
-            if let Ok(c) = Candidate::host(lo, "udp") {
-                add_and_record(&mut rtc, c, &mut gathered);
+        // Local sessions only. On an online session the peer is remote, so a
+        // `127.0.0.1` candidate points at *its* loopback, never at us — and a
+        // TURN relay asked to forward there is refused by the relay host's
+        // kernel (`udp send: Operation not permitted`). See `SessionMode`.
+        if mode.advertises_loopback() {
+            if let Some(lo) = loopback_candidate_addr(local_addr) {
+                if let Ok(c) = Candidate::host(lo, "udp") {
+                    add_and_record(&mut rtc, c, &mut gathered);
+                }
             }
         }
     }
@@ -203,26 +301,56 @@ mod tests {
         assert_eq!(loopback_candidate_addr(lo), None);
     }
 
-    #[test]
-    fn build_rtc_succeeds_for_lan_and_loopback() {
-        assert!(build_rtc("192.168.1.50:54321".parse().unwrap()).is_ok());
-        assert!(build_rtc("127.0.0.1:40000".parse().unwrap()).is_ok());
+    /// The candidate list `build_rtc` gathered, as the verbose log would print it.
+    fn described(local_addr: &str, mode: SessionMode) -> Vec<String> {
+        let (_rtc, gathered) = build_rtc(local_addr.parse().unwrap(), mode).unwrap();
+        gathered.iter().map(|c| c.describe()).collect()
     }
 
     #[test]
-    fn build_rtc_records_the_candidates_it_gathered() {
-        // A LAN address yields host + loopback; both must show up in the list the
-        // verbose ICE log reports.
-        let (_rtc, gathered) = build_rtc("192.168.1.50:54321".parse().unwrap()).unwrap();
+    fn build_rtc_succeeds_for_lan_and_loopback() {
+        for mode in [SessionMode::Local, SessionMode::Online] {
+            assert!(build_rtc("192.168.1.50:54321".parse().unwrap(), mode).is_ok());
+            assert!(build_rtc("127.0.0.1:40000".parse().unwrap(), mode).is_ok());
+        }
+    }
+
+    #[test]
+    fn local_session_records_the_candidates_it_gathered() {
+        // A LAN address in a LOCAL session yields host + loopback; both must show
+        // up in the list the verbose ICE log reports. This is what lets a browser
+        // at 127.0.0.1 and the same-machine e2e harness pair.
         assert_eq!(
-            gathered.iter().map(|c| c.describe()).collect::<Vec<_>>(),
+            described("192.168.1.50:54321", SessionMode::Local),
             vec!["host udp 192.168.1.50:54321", "host udp 127.0.0.1:54321"],
         );
 
-        let (_rtc, lo_only) = build_rtc("127.0.0.1:40000".parse().unwrap()).unwrap();
         assert_eq!(
-            lo_only.iter().map(|c| c.describe()).collect::<Vec<_>>(),
+            described("127.0.0.1:40000", SessionMode::Local),
             vec!["host udp 127.0.0.1:40000"],
+        );
+    }
+
+    #[test]
+    fn online_session_never_advertises_loopback() {
+        // Task 075: a remote peer can only ever probe its OWN loopback with this,
+        // and a TURN relay asked to forward to 127.0.0.1 is refused by the relay
+        // host's kernel ("udp send: Operation not permitted").
+        let gathered = described("192.168.1.50:54321", SessionMode::Online);
+        assert_eq!(gathered, vec!["host udp 192.168.1.50:54321"]);
+        assert!(
+            !gathered.iter().any(|c| c.contains("127.0.0.1")),
+            "an online session must not advertise a loopback candidate: {gathered:?}",
+        );
+    }
+
+    #[test]
+    fn an_already_loopback_bind_is_unaffected_by_mode() {
+        // When the socket itself is bound to loopback the host candidate already
+        // IS loopback — gating changes nothing, in either mode.
+        assert_eq!(
+            described("127.0.0.1:40000", SessionMode::Online),
+            described("127.0.0.1:40000", SessionMode::Local),
         );
     }
 
@@ -230,10 +358,13 @@ mod tests {
     fn relay_only_gathers_nothing_without_turn() {
         // The exact silent-hang shape: relay-only + no TURN allocation means the
         // SDP goes out empty. `log_gathered` must then emit NO_LOCAL_CANDIDATES.
-        let (_rtc, gathered) = build_rtc_relay_only("192.168.1.50:54321".parse().unwrap()).unwrap();
-        assert!(
-            gathered.is_empty(),
-            "relay-only gathers nothing until setup_turn injects the relay candidate",
-        );
+        for mode in [SessionMode::Local, SessionMode::Online] {
+            let (_rtc, gathered) =
+                build_rtc_relay_only("192.168.1.50:54321".parse().unwrap(), mode).unwrap();
+            assert!(
+                gathered.is_empty(),
+                "relay-only gathers nothing until setup_turn injects the relay candidate",
+            );
+        }
     }
 }

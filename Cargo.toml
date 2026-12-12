@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "nullseal"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2021"
 
 [[bin]]
@@ -18,19 +18,26 @@ clap = { version = "4", features = ["derive"] }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
+# Row 59: TCP keepalive (time, interval, probe count) on the LAN data socket. `all` gives
+# `with_retries`. 0.6.4 is already in Cargo.lock (through tokio), so no package is added.
+socket2 = { version = "0.6", features = ["all"] }
+
 # HTTP — rustls with native OS certs (supports corporate proxies like Zscaler)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+
+# TLS provider (task 242): reqwest 0.13 needs one installed; `ring`, as before. Already in Cargo.lock.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # Async utilities (boxed futures for socket/webrtc callbacks)
 futures-util = "0.3"
 
 # Crypto — must be byte-compatible with Web Crypto API
-aes-gcm  = "0.10"
-pbkdf2   = "0.12"
-hmac     = "0.12"
-sha2     = "0.10"
-rand     = "0.8"
-base64   = "0.22"
+aes-gcm  = "0.11"
+pbkdf2   = "0.13"
+hmac     = "0.13"
+sha2     = "0.11"
+rand     = "0.10"
+base64   = "0.23"
 
 # Serialisation
 serde         = { version = "1", features = ["derive"] }
@@ -39,7 +46,7 @@ urlencoding   = "2"
 url           = "2"
 
 # Error handling
-thiserror = "1"
+thiserror = "2"
 anyhow    = "1"
 
 # Password prompt (masked input)
@@ -49,7 +56,10 @@ qr2term = "0.3.3"
 # Folder shares (task 051) — pure-Rust zip pack/extract compiled into the binary.
 # default-features = false keeps out C-backed codecs (bzip2 …); "deflate" is the
 # pure-Rust miniz_oxide backend, so users install nothing.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# zip 9's own "deflate" feature switched to the zlib-rs backend; "deflate-flate2" plus this line keep
+# the pure-Rust miniz_oxide backend zip 2 used, so the archives it writes stay byte-identical (task 238).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # OS-temp-file lifecycle for the packed archive (auto-removed on drop/error).
 tempfile = "3"
 # Ignore rules + workspace walker (task 052) — gitignore-syntax matcher from
@@ -57,19 +67,19 @@ tempfile = "3"
 ignore = "0.4"
 
 # mDNS — local network discovery for -n local P2P sharing
-mdns-sd = "0.11"
+mdns-sd = "0.22"
 
 # Local Socket.IO server (fully-local P2P relay)
-socketioxide = "0.18"
+socketioxide = "0.19"
 axum = "0.8"
 tower = "0.5"
 
 # Socket.io v4 over WebSocket (Phase 6) — minimal client via tungstenite
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 
 # WebRTC — DataChannel only (Phase 7)
 # Always use vendored OpenSSL for portable cross-platform builds.
-str0m = { version = "0.20", default-features = false, features = ["openssl"] }
+str0m = { version = "0.26", default-features = false, features = ["openssl"] }
 openssl = { version = "0.10", features = ["vendored"] }
 
 # Internal crates — signaling (layer A + B) + TURN codec (layer C)
@@ -77,11 +87,61 @@ nullseal-p2p-control = { path = "crates/p2p-control" }
 nullseal-socketio = { path = "crates/socketio" }
 nullseal-turn = { path = "crates/turn" }
 
+# Task 170: folders held by handle (openat/mkdirat/renameat/unlinkat), so a folder swapped
+# for a symlink while a receive runs cannot steer it outside the output folder. Unix only;
+# `src/safe_dir.rs` is the one place that uses it. Already in Cargo.lock through `tempfile`.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+# Task 170 part C: the same, on Windows. Folders are held by handle (`NtCreateFile` relative to the
+# parent's handle, `SetFileInformationByHandle` for rename and delete), a reparse point at any step is
+# refused. Only the calls `src/safe_dir/windows.rs` makes, so only the features they need; version
+# 0.61 is already in Cargo.lock (through mio and tokio), so no package is added.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
 [dev-dependencies]
 # `test-util` (dev-only — it does not reach the shipped binary) gives tests a
 # paused clock, so timeout paths like `await_answer` are covered without the
 # suite actually sleeping for the timeout.
 tokio       = { version = "1", features = ["full", "test-util"] }
 wiremock    = "0.6"
-hex-literal = "0.4"
+# reqwest 0.13 split `.query()` into its own feature; only the manage.rs tests use it, so it is dev-only.
+reqwest     = { version = "0.13", default-features = false, features = ["query"] }
+hex-literal = "1"
 tempfile    = "3"
+
+# Development and test builds: optimise the key-derivation, hash and cipher crates
+# (PBKDF2 runs 250,000 iterations per derivation; at opt-level 0 the connection
+# tests were too slow for their time limits). Release is unaffected; no dependency changes.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.universal-hash]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3

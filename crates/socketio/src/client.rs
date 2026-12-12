@@ -21,6 +21,10 @@ use crate::proto;
 /// Grace period added to `pingInterval` for the default liveness deadline.
 const LIVENESS_GRACE_MS: u64 = 5_000;
 
+/// How long the Engine.IO open and the namespace acknowledgement may take after the WebSocket is
+/// up (row 71's sibling: a server that upgrades and then says nothing held the command for good).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 // ── Transport trait ───────────────────────────────────────────────────────────
 
 /// Abstraction over a WebSocket connection for testability.
@@ -73,10 +77,15 @@ impl SocketIoClient {
     ///
     /// `None` = `pingInterval + LIVENESS_GRACE_MS` (~30 s with default server config).
     pub async fn connect_with_deadline<T: WsTransport>(
-        mut transport: T,
+        transport: T,
         namespace: &str,
         deadline: Option<Duration>,
     ) -> Result<(Self, EventReceiver)> {
+        Self::connect_with_limits(transport, namespace, deadline, HANDSHAKE_TIMEOUT).await
+    }
+
+    /// The Engine.IO open, the namespace connect and its acknowledgement (steps 1 to 3).
+    async fn handshake<T: WsTransport>(transport: &mut T, namespace: &str) -> Result<proto::OpenHandshake> {
         // Step 1: Engine.IO open — expect `0{...}`
         let open_msg = match transport.recv().await {
             Some(msg) => msg,
@@ -105,6 +114,20 @@ impl SocketIoClient {
                 _ => { /* ignore other frames during handshake */ }
             }
         }
+
+        Ok(handshake)
+    }
+
+    /// [`Self::connect_with_deadline`] with the handshake limit given (tests use a short one).
+    pub async fn connect_with_limits<T: WsTransport>(
+        mut transport: T,
+        namespace: &str,
+        deadline: Option<Duration>,
+        handshake_limit: Duration,
+    ) -> Result<(Self, EventReceiver)> {
+        let handshake = tokio::time::timeout(handshake_limit, Self::handshake(&mut transport, namespace))
+            .await
+            .map_err(|_| anyhow::anyhow!("Socket.IO handshake timed out after {} s", handshake_limit.as_secs_f32()))??;
 
         // Set up channels
         let (event_tx, event_rx) = mpsc::unbounded_channel::<InboundEvent>();
@@ -395,6 +418,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn emit_after_background_task_ended_returns_socket_closed() {
+        let mock = MockWs::new(vec![Some(eio_open()), Some(ns_ack("chat")), None]);
+
+        let (client, _events) = SocketIoClient::connect(mock, "chat").await.unwrap();
+
+        // The background task owns the outgoing receiver; `closed()` resolves
+        // once the task has ended and dropped it.
+        tokio::time::timeout(Duration::from_secs(5), client.tx.closed())
+            .await
+            .expect("background task should end after the transport closes");
+
+        let err = client
+            .emit("late", &serde_json::json!({}))
+            .expect_err("emit after close must fail");
+        assert_eq!(err.to_string(), "socket closed");
+    }
+
+    #[tokio::test]
     async fn liveness_deadline_fires_without_pings() {
         // stay_open mock: recv() pends forever once queue is empty,
         // so only the liveness deadline can exit the driver loop.
@@ -458,5 +499,43 @@ mod tests {
         let frames = sent.lock().await;
         // Should have responded with pong during handshake
         assert!(frames.contains(&"3".to_owned()));
+    }
+
+    struct Silent;
+    impl WsTransport for Silent {
+        async fn send(&mut self, _text: String) -> Result<()> { Ok(()) }
+        async fn recv(&mut self) -> Option<String> { std::future::pending::<()>().await; None }
+    }
+
+    /// Row 71's sibling: a server that never sends the Engine.IO open ends the connect at the limit.
+    #[tokio::test]
+    async fn a_server_that_never_opens_ends_the_handshake_at_its_limit() {
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            SocketIoClient::connect_with_limits(Silent, "p2p", None, Duration::from_millis(200)),
+        ).await.expect("still waiting after 5 s");
+        let err = r.err().expect("a silent server cannot be joined");
+        assert!(err.to_string().contains("handshake timed out"), "{err}");
+    }
+
+    /// The default wiring: `connect_with_deadline` gives a silent server `HANDSHAKE_TIMEOUT`, not
+    /// more. Paused clock: the 10 s pass at once, and the test proves the limit by the time elapsed.
+    #[tokio::test(start_paused = true)]
+    async fn connect_with_deadline_ends_a_silent_handshake_at_the_default_limit() {
+        let started = tokio::time::Instant::now();
+        // The outer guard keeps a missing limit a failure, not a hang: with the clock paused and
+        // nothing else sleeping, only a pending timer lets time move.
+        let r = tokio::time::timeout(
+            Duration::from_secs(3600 * 24),
+            SocketIoClient::connect_with_deadline(Silent, "p2p", None),
+        ).await.expect("no handshake limit applied");
+        let err = r.err().expect("a silent server cannot be joined");
+        assert!(err.to_string().contains("handshake timed out"), "{err}");
+        assert_eq!(started.elapsed(), HANDSHAKE_TIMEOUT);
+    }
+
+    #[test]
+    fn the_handshake_limit_is_ten_seconds() {
+        assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
     }
 }

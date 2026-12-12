@@ -24,7 +24,7 @@ use thiserror::Error;
 
 /// Frame-protocol version. Bumped on any incompatible frame change; a mismatch
 /// aborts the run cleanly on both sides (spec §4).
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 
 /// Hard upper bound on one frame's payload. File chunks are
 /// `crypto::STREAM_CHUNK_SIZE` (16 KB) and manifests are batched
@@ -153,7 +153,10 @@ pub enum TransferError {
         "transfer mode mismatch: expected a {expected} transfer, the sender declared {actual}"
     )]
     ModeMismatch { expected: TransferMode, actual: TransferMode },
-    #[error("unsafe path \"{path}\" ({reason}) — transfer aborted, nothing was applied")]
+    #[error(
+        "unsafe path \"{}\" ({reason}) \u{2014} transfer aborted, nothing was applied",
+        crate::transfer::engine::escape_name(.path)
+    )]
     UnsafePath { path: String, reason: String },
     #[error(
         "the sender's hello did not name the shared folder — nothing was written. \
@@ -164,8 +167,22 @@ pub enum TransferError {
     HashMismatch { path: String },
     #[error("unexpected frame: {0}")]
     Unexpected(String),
-    #[error("the peer aborted the transfer: {0}")]
+    #[error("the peer aborted the transfer: {}", crate::transfer::engine::escape_name(.0))]
     PeerAbort(String),
+}
+
+impl TransferError {
+    /// What the other side is told in an `Abort` (sealed): the same sentence with a path as
+    /// it is, not escaped. The peer shows it through its own `PeerAbort` display, which
+    /// escapes it once; escaping here as well would show a backslash twice.
+    pub fn wire_text(&self) -> String {
+        match self {
+            TransferError::UnsafePath { path, reason } => {
+                format!("unsafe path \"{path}\" ({reason}) \u{2014} transfer aborted, nothing was applied")
+            }
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Encode one frame to its wire bytes.
@@ -354,10 +371,10 @@ mod tests {
             );
         }
         // …and decode_message treats a partial DataChannel message as malformed.
-        assert!(matches!(
+        assert_eq!(
             decode_message(&bytes[..7]),
-            Err(TransferError::BadControl(_))
-        ));
+            Err(TransferError::BadControl("truncated frame".into()))
+        );
     }
 
     #[test]
@@ -399,21 +416,32 @@ mod tests {
         let payload = b"{not json";
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(payload);
-        assert!(matches!(decode_frame(&bytes), Err(TransferError::BadControl(_))));
+        let err = decode_frame(&bytes).unwrap_err();
+        assert!(err.to_string().starts_with("malformed control frame: "), "{err}");
 
         // Valid JSON, unknown frame tag inside → still malformed.
         let mut bytes = vec![TAG_CONTROL];
         let payload = br#"{"t":"teleport","x":1}"#;
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(payload);
-        assert!(matches!(decode_frame(&bytes), Err(TransferError::BadControl(_))));
+        let err = decode_frame(&bytes).unwrap_err();
+        assert!(err.to_string().starts_with("malformed control frame: "), "{err}");
+        assert!(err.to_string().contains("teleport"), "{err}");
     }
 
     #[test]
     fn trailing_bytes_in_a_message_are_rejected() {
         let mut bytes = encode_frame(&Frame::Chunk(vec![1, 2])).unwrap();
         bytes.push(0xff);
-        assert!(matches!(decode_message(&bytes), Err(TransferError::BadControl(_))));
+        assert_eq!(
+            decode_message(&bytes),
+            Err(TransferError::BadControl("1 trailing byte(s) after the frame".into()))
+        );
+        bytes.extend_from_slice(&[1, 2]);
+        assert_eq!(
+            decode_message(&bytes),
+            Err(TransferError::BadControl("3 trailing byte(s) after the frame".into()))
+        );
     }
 
     #[test]
@@ -433,5 +461,197 @@ mod tests {
     fn mode_displays_as_the_wire_value() {
         assert_eq!(TransferMode::Sync.to_string(), "sync");
         assert_eq!(TransferMode::File.to_string(), "file");
+    }
+
+    // ── Task 140: the exact wire bytes, the size guards and the error text ───
+
+    fn control_json(frame: ControlFrame) -> String {
+        let bytes = encode_frame(&Frame::Control(frame)).unwrap();
+        assert_eq!(bytes[0], TAG_CONTROL);
+        assert_eq!(
+            u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize,
+            bytes.len() - FRAME_HEADER_LEN,
+            "the length field counts exactly the payload"
+        );
+        String::from_utf8(bytes[FRAME_HEADER_LEN..].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn every_control_frame_has_its_exact_wire_json() {
+        assert_eq!(
+            control_json(ControlFrame::Hello { proto_version: 1, mode: TransferMode::File, folder: None }),
+            r#"{"t":"hello","protoVersion":1,"mode":"file","folder":null}"#
+        );
+        assert_eq!(
+            control_json(ControlFrame::Manifest {
+                files: vec![FileEntry { path: "a/b".into(), size: 7, mode: 420, hash: "ff".into() }],
+                more: true
+            }),
+            r#"{"t":"manifest","files":[{"path":"a/b","size":7,"mode":420,"hash":"ff"}],"more":true}"#
+        );
+        assert_eq!(
+            control_json(ControlFrame::ManifestAck {
+                files: vec![PathHash { path: "a".into(), hash: "ff".into() }],
+                more: false
+            }),
+            r#"{"t":"manifestAck","files":[{"path":"a","hash":"ff"}],"more":false}"#
+        );
+        assert_eq!(
+            control_json(ControlFrame::FileBegin { path: "a".into(), size: 1, mode: 493 }),
+            r#"{"t":"fileBegin","path":"a","size":1,"mode":493}"#
+        );
+        assert_eq!(control_json(ControlFrame::FileEnd { hash: "ab".into() }), r#"{"t":"fileEnd","hash":"ab"}"#);
+        assert_eq!(control_json(ControlFrame::FileOk { path: "a".into() }), r#"{"t":"fileOk","path":"a"}"#);
+        assert_eq!(
+            control_json(ControlFrame::FileFail { path: "a".into(), reason: "r".into() }),
+            r#"{"t":"fileFail","path":"a","reason":"r"}"#
+        );
+        assert_eq!(
+            control_json(ControlFrame::Delete { paths: vec!["x".into(), "y".into()] }),
+            r#"{"t":"delete","paths":["x","y"]}"#
+        );
+        assert_eq!(
+            control_json(ControlFrame::Done { files_sent: 3, bytes: 900, deleted: 1, skipped: 7 }),
+            r#"{"t":"done","filesSent":3,"bytes":900,"deleted":1,"skipped":7}"#
+        );
+        assert_eq!(control_json(ControlFrame::Abort { reason: "x".into() }), r#"{"t":"abort","reason":"x"}"#);
+    }
+
+    #[test]
+    fn a_control_frame_with_an_unknown_extra_field_still_decodes_and_a_missing_required_one_does_not() {
+        let mut bytes = vec![TAG_CONTROL];
+        let payload = br#"{"t":"fileOk","path":"a","future":true}"#;
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        assert_eq!(
+            decode_message(&bytes),
+            Ok(Frame::Control(ControlFrame::FileOk { path: "a".into() }))
+        );
+
+        let mut missing = vec![TAG_CONTROL];
+        let payload = br#"{"t":"fileOk"}"#;
+        missing.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        missing.extend_from_slice(payload);
+        let err = decode_message(&missing).unwrap_err();
+        assert!(err.to_string().starts_with("malformed control frame: "), "{err}");
+        assert!(err.to_string().contains("path"), "{err}");
+    }
+
+    #[test]
+    fn a_chunk_frame_is_the_tag_the_length_and_the_bytes_with_nothing_added() {
+        assert_eq!(encode_frame(&Frame::Chunk(vec![])).unwrap(), vec![2, 0, 0, 0, 0]);
+        assert_eq!(encode_frame(&Frame::Chunk(vec![0xaa, 0xbb])).unwrap(), vec![2, 0, 0, 0, 2, 0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn the_size_guard_is_inclusive_on_both_sides_of_the_wire() {
+        let at_limit = encode_frame(&Frame::Chunk(vec![7u8; MAX_FRAME_BYTES])).unwrap();
+        assert_eq!(&at_limit[1..5], &(MAX_FRAME_BYTES as u32).to_be_bytes());
+        assert_eq!(decode_message(&at_limit).unwrap(), Frame::Chunk(vec![7u8; MAX_FRAME_BYTES]));
+        // A header that claims exactly the limit, with the body not yet here, waits.
+        assert_eq!(decode_frame(&at_limit[..FRAME_HEADER_LEN]).unwrap(), None);
+        assert_eq!(
+            encode_frame(&Frame::Chunk(vec![0u8; MAX_FRAME_BYTES + 1])),
+            Err(TransferError::FrameTooLarge { len: MAX_FRAME_BYTES + 1 })
+        );
+    }
+
+    #[test]
+    fn an_oversized_control_frame_is_refused_on_encode_like_a_chunk() {
+        let files: Vec<FileEntry> = (0..20_000)
+            .map(|i| FileEntry { path: format!("dir/file-{i}.bin"), size: 1, mode: 420, hash: "ab".repeat(32) })
+            .collect();
+        let err = encode_frame(&Frame::Control(ControlFrame::Manifest { files, more: false })).unwrap_err();
+        assert!(err.to_string().starts_with("frame payload too large: "), "{err}");
+        assert!(err.to_string().ends_with("bytes (max 1048576)"), "{err}");
+    }
+
+    #[test]
+    fn the_length_guard_runs_before_the_tag_check_and_a_short_header_waits_whatever_its_tag() {
+        let mut header = vec![99u8];
+        header.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(decode_frame(&header), Err(TransferError::FrameTooLarge { len: u32::MAX as usize }));
+        assert_eq!(decode_frame(&[99, 0, 0, 0]), Ok(None), "four bytes is not yet a header");
+        assert_eq!(decode_message(&[]), Err(TransferError::BadControl("truncated frame".into())));
+    }
+
+    #[test]
+    fn a_chunk_header_with_the_wrong_length_for_its_body_is_incomplete_then_has_trailing_bytes() {
+        // Claims 4 bytes, carries 2: incomplete. Claims 1, carries 3: trailing bytes.
+        assert_eq!(decode_frame(&[2, 0, 0, 0, 4, 1, 2]), Ok(None));
+        assert_eq!(
+            decode_frame(&[2, 0, 0, 0, 1, 1, 2, 3]),
+            Ok(Some((Frame::Chunk(vec![1]), 6)))
+        );
+        assert_eq!(
+            decode_message(&[2, 0, 0, 0, 1, 1, 2, 3]),
+            Err(TransferError::BadControl("2 trailing byte(s) after the frame".into()))
+        );
+    }
+
+    #[test]
+    fn the_protocol_version_and_limits_are_what_the_peer_expects() {
+        assert_eq!(PROTO_VERSION, 2);
+        assert_eq!(MAX_FRAME_BYTES, 1 << 20);
+        assert_eq!(MANIFEST_BATCH, 512);
+        assert_eq!(FRAME_HEADER_LEN, 5);
+        assert_eq!((TAG_CONTROL, TAG_CHUNK), (1, 2));
+    }
+
+    #[test]
+    fn the_transfer_mode_travels_as_a_lowercase_word() {
+        assert_eq!(serde_json::to_string(&TransferMode::Sync).unwrap(), "\"sync\"");
+        assert_eq!(serde_json::to_string(&TransferMode::File).unwrap(), "\"file\"");
+        assert_eq!(serde_json::from_str::<TransferMode>("\"file\"").unwrap(), TransferMode::File);
+        assert!(serde_json::from_str::<TransferMode>("\"zip\"").is_err());
+    }
+
+    #[test]
+    fn every_error_says_what_went_wrong_in_words_the_user_can_act_on() {
+        let cases: Vec<(TransferError, &str)> = vec![
+            (TransferError::FrameTooLarge { len: 5 }, "frame payload too large: 5 bytes (max 1048576)"),
+            (TransferError::UnknownTag(9), "unknown frame tag 9"),
+            (TransferError::BadControl("x".into()), "malformed control frame: x"),
+            (
+                TransferError::VersionMismatch { ours: 1, theirs: 2 },
+                "protocol version mismatch: the peer speaks v2, this CLI speaks v1. Update nullseal on both machines.",
+            ),
+            (
+                TransferError::ModeMismatch { expected: TransferMode::Sync, actual: TransferMode::File },
+                "transfer mode mismatch: expected a sync transfer, the sender declared file",
+            ),
+            (
+                TransferError::UnsafePath { path: "../x".into(), reason: "r".into() },
+                "unsafe path \"../x\" (r) \u{2014} transfer aborted, nothing was applied",
+            ),
+            (
+                TransferError::MissingFolder,
+                "the sender's hello did not name the shared folder \u{2014} nothing was written. Update nullseal on the sending machine.",
+            ),
+            (TransferError::HashMismatch { path: "p".into() }, "hash mismatch for \"p\""),
+            (TransferError::Unexpected("u".into()), "unexpected frame: u"),
+            (TransferError::PeerAbort("bye".into()), "the peer aborted the transfer: bye"),
+        ];
+        for (error, text) in cases {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn what_an_abort_tells_the_peer_carries_the_path_as_it_is_and_every_other_error_as_it_reads() {
+        let unsafe_path = TransferError::UnsafePath { path: "a\u{1b}b".into(), reason: "control character".into() };
+        assert_eq!(unsafe_path.wire_text(), "unsafe path \"a\u{1b}b\" (control character) \u{2014} transfer aborted, nothing was applied");
+        assert!(unsafe_path.to_string().contains("a\\u{1b}b"), "the local text is escaped");
+        assert_eq!(TransferError::MissingFolder.wire_text(), TransferError::MissingFolder.to_string());
+    }
+
+    /// Task 160: a path or a reason that came from the other side never reaches the
+    /// terminal as a control character.
+    #[test]
+    fn an_unsafe_path_and_a_peer_abort_show_a_hostile_text_escaped() {
+        let path = TransferError::UnsafePath { path: "a\u{1b}[2Jb".into(), reason: "control character".into() }.to_string();
+        assert_eq!(path, "unsafe path \"a\\u{1b}[2Jb\" (control character) \u{2014} transfer aborted, nothing was applied");
+        let abort = TransferError::PeerAbort("\u{1b}]0;title\u{7}".into()).to_string();
+        assert_eq!(abort, "the peer aborted the transfer: \\u{1b}]0;title\\u{7}");
     }
 }

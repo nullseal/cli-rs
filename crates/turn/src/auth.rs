@@ -1,6 +1,6 @@
 //! STUN authentication: long-term credential key, HMAC-SHA1 MESSAGE-INTEGRITY, CRC32 FINGERPRINT.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
 use sha1::Sha1;
 use md5::Digest;

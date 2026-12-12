@@ -17,7 +17,7 @@ pub const DEFAULT: RetryPolicy = RetryPolicy {
     backoff_ms: &[1000, 2000, 4000],
 };
 
-/// Timeout waiting for `p2p:ready` or SDP offer on retry attempts.
+/// Timeout waiting for `p2p:both-ready` or SDP offer on retry attempts.
 pub const PEER_TIMEOUT_SECS: u64 = 10;
 
 /// Timeout waiting for DataChannel to open (ICE + DTLS).
@@ -29,8 +29,8 @@ pub const CHANNEL_TIMEOUT_SECS: u64 = 10;
 /// by this point the recipient is already known to be present (`p2p:both-ready`
 /// fired), and before it can answer it must bind a UDP socket and, online, wait
 /// out a TURN allocation. What this bounds is the pathological case — the
-/// recipient never negotiates at all — which previously hung the sender forever
-/// with no output at any verbosity.
+/// recipient never negotiates at all — which, unbounded, would leave the sender
+/// silent for ever at every verbosity.
 pub const ANSWER_TIMEOUT_SECS: u64 = 30;
 
 /// Timeout for the `--sync --local` TCP data connection (task 062): the sender
@@ -38,7 +38,8 @@ pub const ANSWER_TIMEOUT_SECS: u64 = 30;
 ///
 /// By this point signaling has already succeeded, so the only thing left that can
 /// stall is the data port itself (a firewall or endpoint agent dropping the SYN).
-/// Bounded on purpose — an unbounded wait here would repeat bug B3 / task 060.
+/// Bounded on purpose: an unbounded wait here would be the unbounded first wait of task 060
+/// (a peer that never comes keeps the command waiting for ever).
 pub const SYNC_DATA_TIMEOUT_SECS: u64 = 30;
 
 /// Prompt user to manually retry after auto-retries are exhausted.
@@ -79,5 +80,52 @@ pub fn log_retry(attempt: u32, max: u32, reason: &str) {
     crate::commands::log::attempt(attempt, max, reason);
 }
 
+/// What to check when no connection has ever opened. Said once, with the first such line.
+pub const UNCONNECTED_HINT: &str = "Check that UDP is permitted between the two hosts and that a VPN, \
+firewall or endpoint protection is not blocking it.";
+
+/// Log a failed round while no channel has ever opened (task 215, decision 21 option A). `n` is a
+/// display counter kept beside the machine, which resets its own attempt at each re-join until a
+/// channel has opened. `peer` is "recipient" or "sender". The hint comes once, with the first line.
+pub fn log_unconnected_retry(n: u32, peer: &str, reason: &str) {
+    crate::commands::log::unconnected_attempt(n, peer, reason);
+    if n == 1 {
+        crate::commands::log::step(UNCONNECTED_HINT);
+    }
+}
+
 // Backoff/exhaustion logic moved to `crate::p2p::connection::ConnectionMachine`
 // (task 013); its 11 unit tests cover the retry budget + backoff semantics.
+
+#[cfg(test)]
+mod unconnected_tests {
+    use super::*;
+
+    #[test]
+    fn before_any_channel_the_line_counts_up_with_no_limit_and_the_hint_comes_once() {
+        let _ = crate::commands::log::take_captured();
+        for n in 1..=3 {
+            log_unconnected_retry(n, "recipient", "channel open failed\u{2026}");
+        }
+        let lines = crate::commands::log::take_captured();
+        let attempts: Vec<&String> = lines.iter().filter(|l| l.starts_with("Could not connect")).collect();
+        assert_eq!(attempts.len(), 3, "{lines:?}");
+        for (i, l) in attempts.iter().enumerate() {
+            assert!(
+                l.starts_with(&format!("Could not connect to the recipient (attempt {}); still waiting until the session expires", i + 1)),
+                "{l}"
+            );
+            assert!(!l.contains("/3"), "{l}");
+        }
+        assert_eq!(lines.iter().filter(|l| l.contains("UDP")).count(), 1, "the hint once: {lines:?}");
+    }
+
+    #[test]
+    fn the_recipient_side_names_the_sender() {
+        let _ = crate::commands::log::take_captured();
+        log_unconnected_retry(2, "sender", "no offer received\u{2026}");
+        let lines = crate::commands::log::take_captured();
+        assert!(lines[0].starts_with("Could not connect to the sender (attempt 2); still waiting until the session expires"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("UDP")), "no hint after the first line: {lines:?}");
+    }
+}
