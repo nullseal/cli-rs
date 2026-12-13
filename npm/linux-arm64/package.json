@@ -1,0 +1,19 @@
+{
+  "name": "@nullseal/linux-arm64",
+  "version": "0.17.0",
+  "description": "NullSeal CLI binary for Linux arm64",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nullseal/cli-rs"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}
