@@ -64,7 +64,6 @@ mod receiver;
 mod sender;
 pub mod turn;
 
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
@@ -74,6 +73,7 @@ use tokio::net::UdpSocket;
 
 use crate::api::IceServer as ApiIceServer;
 use nullseal_turn::allocate::Credentials;
+use nullseal_turn::control::TurnControl;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
@@ -218,10 +218,18 @@ pub(crate) struct TurnRelay {
     pub server_addr: SocketAddr,
     /// Relay address allocated by the TURN server (used to match Transmit.source).
     pub relay_addr: SocketAddr,
-    /// Allocation credentials for refresh/permissions.
-    pub allocation: turn::TurnAllocation,
-    /// Peer IPs for which CreatePermission has been sent.
-    pub permitted_ips: HashSet<IpAddr>,
+    /// The TURN control machine (task 288): permissions, allocation refresh, recovery from 438.
+    pub control: TurnControl,
+}
+
+impl TurnRelay {
+    pub(crate) fn new(
+        server_addr: SocketAddr,
+        relay_addr: SocketAddr,
+        control: TurnControl,
+    ) -> Self {
+        TurnRelay { server_addr, relay_addr, control }
+    }
 }
 
 /// Attempt TURN allocation using the first TURN server in `ice_servers`.
@@ -262,7 +270,7 @@ pub(crate) async fn setup_turn(
         password: credential,
     };
 
-    let alloc = turn::allocate(socket, server_addr, creds).await.ok()?;
+    let alloc = turn::allocate(socket, server_addr, creds.clone()).await.ok()?;
 
     // Inject relay candidate
     if let Ok(c) = Candidate::relayed(alloc.relayed, local_addr, "udp") {
@@ -273,12 +281,15 @@ pub(crate) async fn setup_turn(
         add_and_record(rtc, c, gathered);
     }
 
-    Some(TurnRelay {
+    let control = TurnControl::new(
+        creds,
         server_addr,
-        relay_addr: alloc.relayed,
-        allocation: alloc,
-        permitted_ips: HashSet::new(),
-    })
+        &alloc.realm,
+        &alloc.nonce,
+        alloc.lifetime,
+        Instant::now(),
+    );
+    Some(TurnRelay::new(server_addr, alloc.relayed, control))
 }
 
 #[cfg(test)]
@@ -293,6 +304,62 @@ mod tests {
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
             "a LAN host candidate must be paired with a loopback candidate for same-machine peers",
         );
+    }
+
+    /// The machine `setup_turn` hands the loop asks with the credentials, realm and nonce the
+    /// Allocate ended with, to the server's address, and is due at half the granted lifetime.
+    #[tokio::test]
+    async fn setup_turn_hands_the_control_machine_the_realm_and_nonce_the_allocate_used() {
+        use nullseal_turn::allocate::build_create_permission;
+        use nullseal_turn::attr::{encode_error_code, encode_xor_address};
+        use nullseal_turn::control::Out;
+        use nullseal_turn::message::{decode, Class, MessageBuilder, Method};
+
+        let fake = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = fake.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let relayed: SocketAddr = "192.0.2.50:49152".parse().unwrap();
+        let servers = [ApiIceServer {
+            urls: serde_json::json!([format!("turn:{server}")]),
+            username: Some("user".into()),
+            credential: Some("pass".into()),
+        }];
+        let (mut rtc, mut gathered) = build_rtc_relay_only(local, SessionMode::Online).unwrap();
+
+        let answering = async {
+            let mut buf = [0u8; 2048];
+            for attempt in 0..2 {
+                let (n, from) = fake.recv_from(&mut buf).await.unwrap();
+                let txn = decode(&buf[..n]).unwrap().txn_id;
+                let class = if attempt == 0 { Class::Error } else { Class::Success };
+                let mut b = MessageBuilder::new(Method::Allocate, class, txn);
+                if attempt == 0 {
+                    b.add_raw_attr(0x0009, &encode_error_code(401, ""));
+                    b.add_realm("the-realm");
+                    b.add_nonce("the-nonce");
+                } else {
+                    b.add_raw_attr(0x0016, &encode_xor_address(&relayed, &txn));
+                    b.add_raw_attr(0x0020, &encode_xor_address(&local, &txn));
+                    b.add_lifetime(600);
+                }
+                fake.send_to(&b.build_raw(), from).await.unwrap();
+            }
+        };
+        let (relay, ()) = tokio::join!(setup_turn(&socket, local, &servers, &mut rtc, &mut gathered), answering);
+        let mut relay = relay.expect("allocated");
+        assert_eq!((relay.server_addr, relay.relay_addr), (server, relayed));
+
+        let peer: SocketAddr = "192.0.2.9:41002".parse().unwrap();
+        let outs = relay.control.want_permission(peer, Instant::now());
+        let [Out::Send(req)] = &outs[..] else { panic!("one request, got {outs:?}") };
+        let txn = decode(&req.bytes).unwrap().txn_id;
+        let key = nullseal_turn::auth::long_term_key("user", "the-realm", "pass");
+        assert_eq!(req.bytes, build_create_permission(&txn, "user", "the-realm", "the-nonce", &key, &peer));
+        // An answer is taken from the server's address only.
+        let ok = MessageBuilder::new(Method::CreatePermission, Class::Success, txn).build_raw();
+        relay.control.handle_packet(server, &ok, Instant::now());
+        assert!(relay.control.is_permitted(peer.ip(), Instant::now()));
     }
 
     #[test]

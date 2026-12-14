@@ -316,13 +316,6 @@ pub async fn run(
     let mut signals_open = true;
     let mut drain_start: Option<Instant> = None;
 
-    // TURN refresh interval (lifetime/2). Default 5 min if no allocation.
-    let refresh_interval = turn_relay
-        .as_ref()
-        .map(|t| Duration::from_secs(t.allocation.lifetime as u64 / 2))
-        .unwrap_or(Duration::from_secs(300));
-    let mut refresh_deadline = Instant::now() + refresh_interval;
-
     loop {
         loop {
             #[cfg(test)]
@@ -368,6 +361,16 @@ pub async fn run(
 
             match rtc.poll_output() {
                 Ok(Output::Timeout(deadline)) => {
+                    // The control arm is the last of a biased select: while packets keep coming it
+                    // is not reached, so what is already due is done first.
+                    if let Some(ref mut relay) = turn_relay {
+                        let now = Instant::now();
+                        if relay.control.next_deadline() <= now {
+                            let outs = relay.control.tick(now);
+                            send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
+                        }
+                    }
+                    let control_deadline = turn_relay.as_ref().map(|r| r.control.next_deadline());
                     let sleep = {
                         let now = Instant::now();
                         if deadline > now {
@@ -404,14 +407,13 @@ pub async fn run(
                                                         return;
                                                     }
                                                 }
-                                            } else if let Some(line) =
-                                                ice_log::describe_turn_error(&buf[..n])
-                                            {
-                                                // A refusal from the relay (403 Forbidden IP,
-                                                // 438 Stale Nonce, …). Everything else here is
-                                                // an ordinary refresh/permission success and
-                                                // stays silent. (task 075)
-                                                ice_debug.note_failure(line);
+                                            } else {
+                                                // An answer to a CreatePermission or a Refresh: the
+                                                // control machine matches it to its request, recovers
+                                                // from a 438 and reports what it gives up (403, 437,
+                                                // no answer, ...). Successes stay silent.
+                                                let outs = relay.control.handle_packet(src, &buf[..n], Instant::now());
+                                                send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
                                             }
                                             break;
                                         }
@@ -484,19 +486,13 @@ pub async fn run(
                             }
                         }
 
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(refresh_deadline)), if turn_relay.is_some() => {
-                            // TURN refresh — fire and forget
-                            if let Some(ref relay) = turn_relay {
-                                let msg = build_refresh_msg(&relay.allocation);
-                                if let Err(e) = socket.send_to(&msg, relay.server_addr).await {
-                                    ice_debug.note_failure(ice_log::format_send_failure(
-                                        "TURN allocation refresh",
-                                        relay.server_addr,
-                                        &e,
-                                    ));
-                                }
+                        // The control machine's own deadline: a retransmission, a permission
+                        // to ask for again, the allocation refresh.
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(control_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)))), if control_deadline.is_some() => {
+                            if let Some(ref mut relay) = turn_relay {
+                                let outs = relay.control.tick(Instant::now());
+                                send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
                             }
-                            refresh_deadline = Instant::now() + refresh_interval;
                         }
                     }
                     break;
@@ -509,20 +505,11 @@ pub async fn run(
                     if let Some(ref mut relay) = turn_relay {
                         if t.source == relay.relay_addr {
                             // Relay traffic — wrap in Send indication
-                            // Ensure CreatePermission for this peer
-                            let peer_ip = t.destination.ip();
-                            if !relay.permitted_ips.contains(&peer_ip) {
-                                relay.permitted_ips.insert(peer_ip);
-                                // Fire-and-forget CreatePermission
-                                let perm_msg = create_permission_msg(&relay.allocation, &t.destination);
-                                if let Err(e) = socket.send_to(&perm_msg, relay.server_addr).await {
-                                    ice_debug.note_failure(ice_log::format_send_failure(
-                                        &format!("TURN CreatePermission for peer {}", t.destination),
-                                        relay.server_addr,
-                                        &e,
-                                    ));
-                                }
-                            }
+                            // Ask the relay for this peer's permission when the control
+                            // machine says one is due. The Send indication goes out either
+                            // way: before the grant the relay may drop it, and ICE resends.
+                            let outs = relay.control.want_permission(t.destination, Instant::now());
+                            send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
                             let ind = indication::build_send_indication(&t.destination, &t.contents);
                             if let Err(e) = socket.send_to(&ind, relay.server_addr).await {
                                 ice_debug.note_failure(ice_log::format_send_failure(
@@ -610,21 +597,31 @@ pub async fn run(
     }
 }
 
-// ── TURN message helpers (fire-and-forget, no response waiting) ───────────────
+// ── TURN control output ───────────────────────────────────────────────────────
 
-use nullseal_turn::allocate::{build_create_permission, build_refresh, new_txn_id};
-use super::turn::TurnAllocation;
-
-/// Build a CreatePermission request message for the given peer.
-fn create_permission_msg(alloc: &TurnAllocation, peer: &SocketAddr) -> Vec<u8> {
-    let txn_id = new_txn_id();
-    build_create_permission(&txn_id, &alloc.username, &alloc.realm, &alloc.nonce, &alloc.key, peer)
-}
-
-/// Build a Refresh request message to keep the TURN allocation alive.
-fn build_refresh_msg(alloc: &TurnAllocation) -> Vec<u8> {
-    let txn_id = new_txn_id();
-    build_refresh(&txn_id, &alloc.username, &alloc.realm, &alloc.nonce, &alloc.key, alloc.lifetime)
+/// Carry out what the TURN control machine asked: send each request to the relay, report each
+/// request it gave up (verbose only, once per distinct line).
+async fn send_control(
+    outs: Vec<nullseal_turn::control::Out>,
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    ice_debug: &mut IceDebug,
+) {
+    use nullseal_turn::control::{Out, RequestKind};
+    for out in outs {
+        match out {
+            Out::Send(req) => {
+                if let Err(e) = socket.send_to(&req.bytes, server_addr).await {
+                    let what = match (req.kind, req.peer) {
+                        (RequestKind::CreatePermission, Some(peer)) => format!("TURN CreatePermission for peer {peer}"),
+                        _ => "TURN allocation refresh".to_string(),
+                    };
+                    ice_debug.note_failure(ice_log::format_send_failure(&what, server_addr, &e));
+                }
+            }
+            Out::Failed(failure) => ice_debug.note_failure(ice_log::describe_turn_failure(&failure)),
+        }
+    }
 }
 
 // ── Routing decision helpers (extracted for testability) ──────────────────────
@@ -721,46 +718,6 @@ mod tests {
             0x08, 0x09, 0x0A, 0x0B, // Transaction ID
         ];
         assert!(classify_inbound_from_turn(&stun_response).is_none());
-    }
-
-    #[test]
-    fn create_permission_msg_is_valid_stun() {
-        let alloc = super::super::turn::TurnAllocation {
-            relayed: test_relay_addr(),
-            srflx: test_local_addr(),
-            lifetime: 600,
-            realm: "nullseal".to_string(),
-            nonce: "testnonce".to_string(),
-            username: "testuser".to_string(),
-            key: nullseal_turn::auth::long_term_key("testuser", "nullseal", "testpass"),
-        };
-        let peer = test_peer_addr();
-        let msg = create_permission_msg(&alloc, &peer);
-        // Should be valid STUN: starts with method, has magic cookie
-        assert!(msg.len() >= 20, "STUN message too short");
-        assert_eq!(&msg[4..8], &[0x21, 0x12, 0xA4, 0x42], "Missing STUN magic cookie");
-        // Method type for CreatePermission = 0x0008
-        assert_eq!(msg[0] & 0x3F, 0x00);
-        assert_eq!(msg[1], 0x08);
-    }
-
-    #[test]
-    fn refresh_msg_is_valid_stun() {
-        let alloc = super::super::turn::TurnAllocation {
-            relayed: test_relay_addr(),
-            srflx: test_local_addr(),
-            lifetime: 600,
-            realm: "nullseal".to_string(),
-            nonce: "testnonce".to_string(),
-            username: "testuser".to_string(),
-            key: nullseal_turn::auth::long_term_key("testuser", "nullseal", "testpass"),
-        };
-        let msg = build_refresh_msg(&alloc);
-        assert!(msg.len() >= 20, "STUN message too short");
-        assert_eq!(&msg[4..8], &[0x21, 0x12, 0xA4, 0x42], "Missing STUN magic cookie");
-        // Method type for Refresh = 0x0004
-        assert_eq!(msg[0] & 0x3F, 0x00);
-        assert_eq!(msg[1], 0x04);
     }
 
     #[tokio::test]
@@ -993,6 +950,184 @@ mod tests {
         assert!(pending_offer.is_none(), "the answer was applied to the offer");
         let remote: Vec<String> = ice_debug.remote.iter().map(|c| c.addr.clone()).collect();
         assert_eq!(remote, ["192.0.2.9:40009", "127.0.0.1:41002"], "the early candidate first, then the answer's own");
+    }
+
+    // ── TURN control through the loop (task 288) ──
+
+    /// What a fake relay saw of one CreatePermission request.
+    struct SeenPermission {
+        txn: [u8; 12],
+        nonce: String,
+        peer: SocketAddr,
+        bytes: Vec<u8>,
+        at: Instant,
+    }
+
+    /// Send indications the fake relay saw, by when they came.
+    #[derive(Default)]
+    struct SeenSends {
+        before_request: usize,
+        while_pending: usize,
+        after_grant: usize,
+    }
+
+    /// How the fake relay answers its n-th CreatePermission (counted from 1).
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Silence,
+        StaleNonce,
+        Success,
+    }
+
+    /// The loop on one side (only a relayed candidate, so every packet it sends goes through
+    /// the relay), a fake relay on the other. Returns what the relay saw: every
+    /// CreatePermission, and how many Send indications came after the grant. Ends when the
+    /// relay has granted, has seen a Send after it and has been quiet for 300 ms, or at 8 s.
+    async fn run_against_fake_relay(policy: fn(usize) -> Reply) -> (Vec<SeenPermission>, SeenSends, SocketAddr) {
+        use crate::webrtc::{build_rtc, build_rtc_relay_only, SessionMode};
+        use nullseal_turn::allocate::Credentials;
+        use nullseal_turn::attr::{encode_error_code, Attribute};
+        use nullseal_turn::control::TurnControl;
+        use nullseal_turn::message::{self, Class, MessageBuilder, Method};
+
+        let fake = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = fake.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = socket.local_addr().unwrap();
+        let relay_addr: SocketAddr = "192.0.2.50:49152".parse().unwrap();
+        let remote_addr: SocketAddr = "192.0.2.9:41002".parse().unwrap();
+
+        let (mut rtc, _) = build_rtc_relay_only(local_addr, SessionMode::Online).unwrap();
+        rtc.add_local_candidate(str0m::Candidate::relayed(relay_addr, local_addr, "udp").unwrap());
+        let mut api = rtc.sdp_api();
+        api.add_channel("nullseal-transfer".to_string());
+        let (offer, pending) = api.apply().unwrap();
+        let (mut answering, _) = build_rtc(remote_addr, SessionMode::Online).unwrap();
+        let answer = answering
+            .sdp_api()
+            .accept_offer(str0m::change::SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap())
+            .unwrap();
+        rtc.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let creds = Credentials { username: "user".into(), password: "pass".into() };
+        let control = TurnControl::new(creds, server_addr, "realm", "old", 600, Instant::now());
+        let relay = TurnRelay::new(server_addr, relay_addr, control);
+
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel::<LoopCmd>(4);
+        let (_signal_tx, mut signal_rx) = mpsc::channel::<Signal>(4);
+        let close = tokio::sync::Notify::new();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<LoopEvent>();
+        let looping = run(
+            rtc,
+            socket,
+            local_addr,
+            &mut cmd_rx,
+            &mut signal_rx,
+            &close,
+            &event_tx,
+            None,
+            None,
+            Some(relay),
+            IceDebug::new(Vec::new(), Vec::new()),
+        );
+
+        let relay_side = async {
+            let mut buf = vec![0u8; 2048];
+            let mut permissions: Vec<SeenPermission> = Vec::new();
+            let mut sends = SeenSends::default();
+            let mut granted = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok((n, from))) = tokio::time::timeout(Duration::from_millis(300), fake.recv_from(&mut buf)).await else {
+                    if granted && sends.after_grant > 0 {
+                        break; // quiet: nothing more is being asked
+                    }
+                    continue;
+                };
+                let Some(msg) = message::decode(&buf[..n]) else { continue };
+                if msg.class == Class::Indication && msg.method == Method::Send.code() {
+                    if granted {
+                        sends.after_grant += 1;
+                    } else if permissions.is_empty() {
+                        sends.before_request += 1;
+                    } else {
+                        sends.while_pending += 1;
+                    }
+                } else if msg.class == Class::Request && msg.method == Method::CreatePermission.code() {
+                    let nonce = msg.attrs.iter().find_map(|a| if let Attribute::Nonce(n) = a { Some(n.clone()) } else { None }).unwrap();
+                    let peer = msg.attrs.iter().find_map(|a| if let Attribute::XorPeerAddress(p) = a { Some(*p) } else { None }).unwrap();
+                    permissions.push(SeenPermission { txn: msg.txn_id, nonce, peer, bytes: buf[..n].to_vec(), at: Instant::now() });
+                    let answer = match policy(permissions.len()) {
+                        Reply::Silence => continue,
+                        Reply::StaleNonce => {
+                            let mut b = MessageBuilder::new(Method::CreatePermission, Class::Error, msg.txn_id);
+                            b.add_raw_attr(0x0009, &encode_error_code(438, "Stale Nonce"));
+                            b.add_realm("realm");
+                            b.add_nonce("fresh");
+                            b.build_raw()
+                        }
+                        Reply::Success => {
+                            granted = true;
+                            MessageBuilder::new(Method::CreatePermission, Class::Success, msg.txn_id).build_raw()
+                        }
+                    };
+                    fake.send_to(&answer, from).await.unwrap();
+                }
+            }
+            (permissions, sends)
+        };
+
+        let (permissions, sends) = tokio::select! {
+            _ = looping => panic!("the loop ended"),
+            seen = relay_side => seen,
+        };
+        (permissions, sends, remote_addr)
+    }
+
+    /// The relay answers the first CreatePermission with 438 and a fresh nonce, the second with
+    /// success. The loop must ask again with the fresh nonce and a new transaction ID (valid
+    /// MESSAGE-INTEGRITY), keep sending through the relay, and not ask a third time.
+    #[tokio::test]
+    async fn a_438_on_create_permission_is_recovered_by_the_loop_and_the_data_keeps_flowing() {
+        let (permissions, sends, remote_addr) = run_against_fake_relay(|n| {
+            if n == 1 { Reply::StaleNonce } else { Reply::Success }
+        })
+        .await;
+
+        assert_eq!(permissions.len(), 2, "one 438, one resend, and no third request");
+        assert_eq!(permissions[0].nonce, "old");
+        assert_eq!(permissions[1].nonce, "fresh", "the resend carries the nonce from the 438");
+        assert_ne!(permissions[0].txn, permissions[1].txn, "a new transaction ID");
+        let key = nullseal_turn::auth::long_term_key("user", "realm", "pass");
+        let expected = nullseal_turn::allocate::build_create_permission(
+            &permissions[1].txn, "user", "realm", "fresh", &key, &permissions[1].peer,
+        );
+        assert_eq!(permissions[1].bytes, expected, "valid MESSAGE-INTEGRITY for the fresh nonce");
+        assert_eq!(permissions[1].peer, remote_addr);
+        assert!(sends.after_grant > 0, "data kept flowing through the relay after the grant");
+        assert_eq!(sends.before_request, 0, "the permission is asked for before the first Send indication");
+        let gap = permissions[1].at.duration_since(permissions[0].at);
+        assert!(gap < Duration::from_millis(400), "resent on the 438, not by the 500 ms retransmission: {gap:?}");
+    }
+
+    /// A request the relay never answers is sent again by the loop, on the machine's schedule
+    /// (about 500 ms, the same bytes), without any packet or timer of str0m's asking for it.
+    #[tokio::test]
+    async fn a_create_permission_the_relay_ignores_is_retransmitted_by_the_loop_after_about_500_ms() {
+        let (permissions, sends, _) = run_against_fake_relay(|n| {
+            if n == 1 { Reply::Silence } else { Reply::Success }
+        })
+        .await;
+
+        assert_eq!(permissions.len(), 2, "the request and its one retransmission");
+        assert_eq!(permissions[1].bytes, permissions[0].bytes, "a retransmission is the same request");
+        let gap = permissions[1].at.duration_since(permissions[0].at);
+        assert!(
+            gap >= Duration::from_millis(400) && gap < Duration::from_millis(1500),
+            "retransmitted after {gap:?}"
+        );
+        assert!(sends.after_grant > 0);
+        assert!(sends.while_pending > 0, "Sends are not held back while the permission is pending");
     }
 
     /// "event loop closed" is said when the loop is gone, and only then.

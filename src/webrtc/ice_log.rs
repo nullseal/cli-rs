@@ -23,7 +23,7 @@
 //! *remote* peer is the case that bit us — the relay's kernel refused to forward
 //! to it (`udp send: Operation not permitted`) and the CLI said nothing, so the
 //! diagnosis had to come from the operator's coturn log. [`format_send_failure`]
-//! and [`describe_turn_error`] give the client its own view of that: the UDP
+//! and [`describe_turn_failure`] give the client its own view of that: the UDP
 //! sends the OS refused, and the error responses the relay sent back.
 //!
 //! The parsing/formatting half is pure and unit-tested; only the `log_*`
@@ -31,8 +31,7 @@
 
 use std::net::SocketAddr;
 
-use nullseal_turn::attr::Attribute;
-use nullseal_turn::message::{self, Class, Method};
+use nullseal_turn::control::{Cause, Failure, MAX_STALE_RETRIES, MAX_TRANSMISSIONS};
 use serde_json::Value;
 
 /// One ICE candidate reduced to the three fields worth logging.
@@ -166,36 +165,29 @@ pub fn format_send_failure(route: &str, destination: SocketAddr, err: &std::io::
     )
 }
 
-/// Render the one line worth logging for a **TURN error response**.
-///
-/// The event loop already ignores every non-`Data` packet from the relay as a
-/// "control response"; among those are the relay's refusals — `403 Forbidden IP`
-/// for a peer address it will not serve, `438 Stale Nonce` for an allocation
-/// that has silently died. Those are exactly the relay-level failures we could
-/// not see from the client.
-///
-/// Returns `None` for anything that is not a decodable STUN **error** response,
-/// so an ordinary success response never produces a scary line.
-pub fn describe_turn_error(packet: &[u8]) -> Option<String> {
-    let msg = message::decode(packet)?;
-    if msg.class != Class::Error {
-        return None;
+/// Render the one line worth logging for a **TURN request the control machine gave up**
+/// (task 288). A refusal keeps the text task 075 introduced; the two new causes say what
+/// happened and name the peer. Never the nonce, the username, a key or the password.
+pub fn describe_turn_failure(failure: &Failure) -> String {
+    let method = format!("{:?}", failure.kind);
+    let peer = failure.peer.map(|p| format!(" for peer {p}")).unwrap_or_default();
+    match &failure.cause {
+        Cause::ErrorResponse { code, reason } => {
+            let detail = if *code == 0 { "no ERROR-CODE attribute".to_string() } else { format!("{code} {reason}") };
+            format!(
+                "TURN {method} error response from the relay: {detail} — the relay \
+                 refused this request, so a relayed candidate pair may not work."
+            )
+        }
+        Cause::StaleNonceLimit => format!(
+            "TURN {method}{peer}: the relay kept answering 438 Stale Nonce, even after {MAX_STALE_RETRIES} \
+             resends with its new nonce — a relayed candidate pair may not work."
+        ),
+        Cause::NoAnswer => format!(
+            "TURN {method}{peer}: no answer from the relay after {MAX_TRANSMISSIONS} tries — \
+             a relayed candidate pair may not work."
+        ),
     }
-    let method = Method::from_code(msg.method)
-        .map(|m| format!("{m:?}"))
-        .unwrap_or_else(|| format!("method 0x{:03x}", msg.method));
-    let detail = msg
-        .attrs
-        .iter()
-        .find_map(|a| match a {
-            Attribute::ErrorCode { code, reason } => Some(format!("{code} {reason}")),
-            _ => None,
-        })
-        .unwrap_or_else(|| "no ERROR-CODE attribute".to_string());
-    Some(format!(
-        "TURN {method} error response from the relay: {detail} — the relay \
-         refused this request, so a relayed candidate pair may not work."
-    ))
 }
 
 // ── Logging (verbose only) ───────────────────────────────────────────────────
@@ -374,40 +366,35 @@ mod tests {
         assert!(direct.contains("192.168.1.7:49812"));
     }
 
-    /// Build a real TURN error response so the decoder is exercised, not mocked.
-    fn turn_error_response(method: Method, code: u16, reason: &str) -> Vec<u8> {
-        let mut b = message::MessageBuilder::new(method, Class::Error, [7u8; 12]);
-        b.add_raw_attr(0x0009, &nullseal_turn::attr::encode_error_code(code, reason));
-        b.build_raw()
+    #[test]
+    fn a_refused_request_is_described_with_the_method_the_code_and_the_reason() {
+        use nullseal_turn::control::RequestKind;
+        let line = |kind, code, reason: &str| {
+            describe_turn_failure(&Failure { kind, peer: None, cause: Cause::ErrorResponse { code, reason: reason.into() } })
+        };
+        assert_eq!(
+            line(RequestKind::CreatePermission, 403, "Forbidden IP"),
+            "TURN CreatePermission error response from the relay: 403 Forbidden IP — the relay refused this request, \
+             so a relayed candidate pair may not work."
+        );
+        assert!(line(RequestKind::Refresh, 437, "").starts_with("TURN Refresh error response from the relay: 437 "));
+        assert!(line(RequestKind::Refresh, 0, "").contains("relay: no ERROR-CODE attribute —"));
     }
 
     #[test]
-    fn turn_error_response_is_described_with_code_and_reason() {
-        // 403 Forbidden IP is exactly what a relay answers for a peer address it
-        // refuses to serve — a failure otherwise visible only server-side.
-        let line = describe_turn_error(&turn_error_response(
-            Method::CreatePermission,
-            403,
-            "Forbidden IP",
-        ))
-        .expect("an error-class response must be described");
-        assert!(line.contains("CreatePermission"), "{line}");
-        assert!(line.contains("403"), "{line}");
-        assert!(line.contains("Forbidden IP"), "{line}");
-
-        let stale = describe_turn_error(&turn_error_response(Method::Refresh, 438, "Stale Nonce"))
-            .unwrap();
-        assert!(stale.contains("Refresh") && stale.contains("438"), "{stale}");
-    }
-
-    #[test]
-    fn non_error_turn_traffic_produces_no_failure_line() {
-        // A success response and non-STUN bytes must NOT be reported as failures —
-        // a diagnostic that cries wolf is worse than none.
-        let ok = message::MessageBuilder::new(Method::Refresh, Class::Success, [7u8; 12]).build_raw();
-        assert!(describe_turn_error(&ok).is_none());
-        assert!(describe_turn_error(b"not a stun message at all").is_none());
-        assert!(describe_turn_error(&[]).is_none());
+    fn a_stale_nonce_limit_and_a_missing_answer_are_described_with_the_peer_and_no_secret() {
+        use nullseal_turn::control::RequestKind;
+        let peer: SocketAddr = "198.51.100.1:5000".parse().unwrap();
+        let stale = describe_turn_failure(&Failure {
+            kind: RequestKind::CreatePermission,
+            peer: Some(peer),
+            cause: Cause::StaleNonceLimit,
+        });
+        assert!(stale.contains("CreatePermission for peer 198.51.100.1:5000"), "{stale}");
+        assert!(stale.contains("438") && stale.contains("3 resends"), "{stale}");
+        let silent = describe_turn_failure(&Failure { kind: RequestKind::Refresh, peer: None, cause: Cause::NoAnswer });
+        assert!(silent.starts_with("TURN Refresh: no answer from the relay after 5 tries"), "{silent}");
+        assert!(!silent.contains(" for peer"), "{silent}");
     }
 
     #[test]

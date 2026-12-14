@@ -10,10 +10,7 @@ use anyhow::{anyhow, Result};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-use nullseal_turn::allocate::{
-    Action, AllocateMachine, Credentials,
-    build_create_permission, build_refresh, new_txn_id,
-};
+use nullseal_turn::allocate::{Action, AllocateMachine, Credentials, new_txn_id};
 
 /// Result of a successful TURN allocation.
 #[derive(Debug, Clone)]
@@ -24,12 +21,9 @@ pub struct TurnAllocation {
     pub srflx: SocketAddr,
     /// Lifetime in seconds.
     pub lifetime: u32,
-    /// Credentials used (needed for refresh/permission).
-    pub username: String,
+    /// The realm and nonce the Allocate used: the control machine starts from them.
     pub realm: String,
     pub nonce: String,
-    /// The long-term credential key (MD5).
-    pub key: [u8; 16],
 }
 
 /// UDP recv timeout for TURN messages.
@@ -85,17 +79,12 @@ pub async fn allocate(
                             socket.send_to(&data, server).await?;
                         }
                         Action::Allocated(alloc) => {
-                            let key = nullseal_turn::auth::long_term_key(
-                                &creds.username, &captured_realm, &creds.password,
-                            );
                             return Ok(TurnAllocation {
                                 relayed: alloc.relayed,
                                 srflx: alloc.srflx,
                                 lifetime: alloc.lifetime,
-                                username: creds.username.clone(),
                                 realm: captured_realm,
                                 nonce: captured_nonce,
-                                key,
                             });
                         }
                         Action::Error(e) => {
@@ -115,91 +104,6 @@ pub async fn allocate(
                 socket.send_to(&initial_msg, server).await?;
             }
         }
-    }
-}
-
-/// Send a Refresh request to keep the allocation alive.
-///
-/// Should be called at `lifetime / 2` intervals.
-#[allow(dead_code)] // blocking version; event loop uses fire-and-forget
-pub async fn refresh(
-    socket: &UdpSocket,
-    server: SocketAddr,
-    alloc: &TurnAllocation,
-    lifetime: u32,
-) -> Result<()> {
-    let txn_id = new_txn_id();
-    let msg = build_refresh(
-        &txn_id,
-        &alloc.username,
-        &alloc.realm,
-        &alloc.nonce,
-        &alloc.key,
-        lifetime,
-    );
-    socket.send_to(&msg, server).await?;
-
-    // Wait for success response
-    let mut buf = [0u8; 2048];
-    let recv_result = timeout(RECV_TIMEOUT, socket.recv_from(&mut buf)).await;
-    match recv_result {
-        Ok(Ok((len, _))) => {
-            if let Some(parsed) = nullseal_turn::message::decode(&buf[..len]) {
-                if parsed.class == nullseal_turn::message::Class::Success {
-                    return Ok(());
-                }
-                // Check for error
-                for attr in &parsed.attrs {
-                    if let nullseal_turn::attr::Attribute::ErrorCode { code, reason } = attr {
-                        return Err(anyhow!("TURN refresh error {}: {}", code, reason));
-                    }
-                }
-            }
-            Err(anyhow!("TURN refresh: unexpected response"))
-        }
-        Ok(Err(e)) => Err(anyhow!("UDP recv error during refresh: {}", e)),
-        Err(_) => Err(anyhow!("TURN refresh timed out")),
-    }
-}
-
-/// Send a CreatePermission request for the given peer address.
-#[allow(dead_code)] // blocking version; event loop uses fire-and-forget
-pub async fn create_permission(
-    socket: &UdpSocket,
-    server: SocketAddr,
-    alloc: &TurnAllocation,
-    peer: &SocketAddr,
-) -> Result<()> {
-    let txn_id = new_txn_id();
-    let msg = build_create_permission(
-        &txn_id,
-        &alloc.username,
-        &alloc.realm,
-        &alloc.nonce,
-        &alloc.key,
-        peer,
-    );
-    socket.send_to(&msg, server).await?;
-
-    // Wait for success response
-    let mut buf = [0u8; 2048];
-    let recv_result = timeout(RECV_TIMEOUT, socket.recv_from(&mut buf)).await;
-    match recv_result {
-        Ok(Ok((len, _))) => {
-            if let Some(parsed) = nullseal_turn::message::decode(&buf[..len]) {
-                if parsed.class == nullseal_turn::message::Class::Success {
-                    return Ok(());
-                }
-                for attr in &parsed.attrs {
-                    if let nullseal_turn::attr::Attribute::ErrorCode { code, reason } = attr {
-                        return Err(anyhow!("TURN CreatePermission error {}: {}", code, reason));
-                    }
-                }
-            }
-            Err(anyhow!("TURN CreatePermission: unexpected response"))
-        }
-        Ok(Err(e)) => Err(anyhow!("UDP recv error during CreatePermission: {}", e)),
-        Err(_) => Err(anyhow!("TURN CreatePermission timed out")),
     }
 }
 
@@ -264,7 +168,7 @@ mod tests {
     ///    ```
     #[tokio::test]
     #[ignore]
-    async fn turn_integration_allocate_and_permission() {
+    async fn turn_integration_allocate_against_coturn() {
         // These match the coturn config in docker-compose.coturn.yml
         let server: SocketAddr = "127.0.0.1:3478".parse().unwrap();
         let creds = Credentials {
@@ -286,14 +190,8 @@ mod tests {
         assert_ne!(alloc.srflx.port(), 0);
         assert!(alloc.lifetime > 0);
 
-        // Test CreatePermission for an arbitrary peer
-        let peer: SocketAddr = "10.0.0.1:9999".parse().unwrap();
-        create_permission(&socket, server, &alloc, &peer).await.unwrap();
-        println!("  CreatePermission for {} succeeded", peer);
-
-        // Test Refresh
-        refresh(&socket, server, &alloc, alloc.lifetime).await.unwrap();
-        println!("  Refresh succeeded");
-        println!("=== All TURN operations verified ===");
+        // CreatePermission and Refresh are the control machine's job (`nullseal_turn::control`,
+        // task 288), tested there with a fake clock and here only through the event loop.
+        println!("=== TURN allocation verified ===");
     }
 }

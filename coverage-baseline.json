@@ -892,6 +892,7 @@
     "crates/socketio/src/lib.rs": "Only `pub mod` declarations; no executable code, so llvm-cov reports no counts for it.",
     "crates/turn/src/lib.rs": "Only `pub mod` declarations; no executable code, so llvm-cov reports no counts for it.",
     "crates/turn/tests/rfc5769.rs": "Integration-test file (byte-exact RFC 5769 vectors): it is test code, and llvm-cov does not report integration-test sources as measured files.",
+    "crates/turn/tests/turn_control.rs": "Integration-test file (the TURN control machine `crates/turn/src/control.rs` driven with a fake clock, task 288): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the lines of `control.rs`.",
     "src/p2p/mod.rs": "Only `pub mod` declarations; no executable code, so llvm-cov reports no counts for it.",
     "src/safe_dir/windows.rs": "The Windows half of `safe_dir` (task 170 part C): `cfg(windows)` code, not compiled on the Mac that measures coverage, so llvm-cov reports no counts for it. It is compiled by `cargo check --offline [--tests] --target x86_64-pc-windows-gnu` and has never been run; its tests run only with `cargo test` on Windows.",
     "src/transfer/mod.rs": "Only `pub mod` declarations (plus doc comments); no executable code, so llvm-cov reports no counts for it.",
