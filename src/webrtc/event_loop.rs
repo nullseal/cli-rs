@@ -65,6 +65,17 @@ impl IceDebug {
         }
     }
 
+    /// A packet for a private peer was dropped instead of going through a public relay
+    /// (task 295). Says so once per peer, under the same cap as the failure lines.
+    fn note_private_peer_skipped(&mut self, peer: SocketAddr) {
+        // No `is_verbose()` guard on purpose: `log::event` checks verbosity itself, and the
+        // capture-based tests need the line recorded.
+        let line = ice_log::format_private_peer_skipped(peer);
+        if self.record_failure(&line) {
+            crate::commands::log::event(&line);
+        }
+    }
+
     fn note_remote_json(&mut self, v: &Value) {
         if let Some(c) = ice_log::candidate_from_json(v) {
             if !self.remote.contains(&c) {
@@ -503,29 +514,38 @@ pub async fn run(
                     // nominated pair — that is our selected-pair line.
                     ice_debug.note_transmit(t.source, t.destination);
                     if let Some(ref mut relay) = turn_relay {
-                        if t.source == relay.relay_addr {
-                            // Relay traffic — wrap in Send indication
-                            // Ask the relay for this peer's permission when the control
-                            // machine says one is due. The Send indication goes out either
-                            // way: before the grant the relay may drop it, and ICE resends.
-                            let outs = relay.control.want_permission(t.destination, Instant::now());
-                            send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
-                            let ind = indication::build_send_indication(&t.destination, &t.contents);
-                            if let Err(e) = socket.send_to(&ind, relay.server_addr).await {
-                                ice_debug.note_failure(ice_log::format_send_failure(
-                                    &format!("via TURN relay, peer {}", t.destination),
-                                    relay.server_addr,
-                                    &e,
-                                ));
+                        match route_of(t.source, t.destination, relay.relay_addr) {
+                            Route::SkipPrivatePeer => {
+                                // A public relay's host cannot reach a private address and
+                                // may close the relay for it (task 295): no permission, no
+                                // Send. The pair fails as it would have; the relay lives.
+                                ice_debug.note_private_peer_skipped(t.destination);
                             }
-                        } else {
-                            // Direct send (host/srflx candidate)
-                            if let Err(e) = socket.send_to(&t.contents, t.destination).await {
-                                ice_debug.note_failure(ice_log::format_send_failure(
-                                    "direct",
-                                    t.destination,
-                                    &e,
-                                ));
+                            Route::Relay => {
+                                // Relay traffic — wrap in Send indication
+                                // Ask the relay for this peer's permission when the control
+                                // machine says one is due. The Send indication goes out either
+                                // way: before the grant the relay may drop it, and ICE resends.
+                                let outs = relay.control.want_permission(t.destination, Instant::now());
+                                send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
+                                let ind = indication::build_send_indication(&t.destination, &t.contents);
+                                if let Err(e) = socket.send_to(&ind, relay.server_addr).await {
+                                    ice_debug.note_failure(ice_log::format_send_failure(
+                                        &format!("via TURN relay, peer {}", t.destination),
+                                        relay.server_addr,
+                                        &e,
+                                    ));
+                                }
+                            }
+                            Route::Direct => {
+                                // Direct send (host/srflx candidate)
+                                if let Err(e) = socket.send_to(&t.contents, t.destination).await {
+                                    ice_debug.note_failure(ice_log::format_send_failure(
+                                        "direct",
+                                        t.destination,
+                                        &e,
+                                    ));
+                                }
                             }
                         }
                     } else if let Err(e) = socket.send_to(&t.contents, t.destination).await {
@@ -633,8 +653,32 @@ pub(crate) fn classify_inbound_from_turn(buf: &[u8]) -> Option<(SocketAddr, Vec<
     indication::parse_data_indication(buf)
 }
 
+/// How one outgoing ICE packet leaves, when a TURN relay is in use (task 295).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// Straight from the socket to the destination (host or srflx candidate).
+    Direct,
+    /// Wrapped in a Send indication to the relay, after asking for a permission.
+    Relay,
+    /// Dropped: a public relay is not asked to reach a private address.
+    SkipPrivatePeer,
+}
+
+/// Decide the route of a packet from `source` to `destination`. Only a packet sourced from the
+/// relayed candidate can be skipped: if the relay's own address is public and the destination is
+/// not, the relay's host would refuse the send and coturn 4.12.0 closes the relay socket for it.
+/// A relay on a private or loopback address (the local test stack) is not affected.
+pub(crate) fn route_of(source: SocketAddr, destination: SocketAddr, relay_addr: SocketAddr) -> Route {
+    if !is_relay_routed(source, relay_addr) {
+        Route::Direct
+    } else if super::net::is_public_ip(&relay_addr.ip()) && !super::net::is_public_ip(&destination.ip()) {
+        Route::SkipPrivatePeer
+    } else {
+        Route::Relay
+    }
+}
+
 /// Determine whether an outbound transmit should be routed via TURN relay.
-#[cfg(test)]
 pub(crate) fn is_relay_routed(source: SocketAddr, relay_addr: SocketAddr) -> bool {
     source == relay_addr
 }
@@ -676,6 +720,42 @@ mod tests {
         }
         assert_eq!(dbg.seen_failures.len(), MAX_LOGGED_FAILURES);
         assert!(!dbg.record_failure("one too many"));
+    }
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn route_of_skips_only_a_non_public_destination_behind_a_public_relay() {
+        let relay = sa("1.1.1.77:49152");
+        assert_eq!(route_of(relay, sa("192.168.7.20:41004"), relay), Route::SkipPrivatePeer);
+        assert_eq!(route_of(relay, sa("8.8.8.9:41003"), relay), Route::Relay);
+        // The rule is off when the relay itself is not public.
+        for private_relay in ["127.0.0.1:49152", "10.1.2.3:49152", "192.0.2.50:49152"] {
+            let r = sa(private_relay);
+            assert_eq!(route_of(r, sa("192.168.7.20:41004"), r), Route::Relay, "{private_relay}");
+        }
+    }
+
+    #[test]
+    fn route_of_never_skips_a_direct_send_even_to_a_private_address() {
+        let relay = sa("1.1.1.77:49152");
+        let local = sa("192.168.1.100:5000");
+        assert_eq!(route_of(local, sa("192.168.7.20:41004"), relay), Route::Direct);
+        assert_eq!(route_of(local, sa("8.8.8.9:41003"), relay), Route::Direct);
+    }
+
+    #[test]
+    fn a_skipped_peer_is_reported_once_and_a_second_peer_once_more() {
+        let _ = crate::commands::log::take_captured();
+        let mut dbg = IceDebug::new(Vec::new(), Vec::new());
+        for _ in 0..5 {
+            dbg.note_private_peer_skipped(sa("192.168.7.20:41004"));
+        }
+        assert_eq!(crate::commands::log::captured_count("192.168.7.20:41004"), 1);
+        dbg.note_private_peer_skipped(sa("192.168.7.21:41004"));
+        assert_eq!(crate::commands::log::captured_count("not tried through the relay"), 2);
     }
 
     #[test]
@@ -971,6 +1051,54 @@ mod tests {
         after_grant: usize,
     }
 
+    /// What one run of the loop against the fake relay looks like from the relay's side.
+    struct RelayRun {
+        permissions: Vec<SeenPermission>,
+        sends: SeenSends,
+        /// Destination of every Send indication, in arrival order.
+        send_peers: Vec<SocketAddr>,
+        /// Send indications that reached a relay which had already died (see `dies_on_private`).
+        sends_after_death: usize,
+        /// Set when a relay that dies like coturn 4.12.0 saw its first Send to 192.168.x.x.
+        died: bool,
+    }
+
+    /// How a run of the fake relay is set up. `Default` is the 438 tests' setup.
+    struct FakeRelay {
+        /// The relayed candidate's own address (what the loop calls `relay_addr`).
+        relay_addr: SocketAddr,
+        /// The peers' candidates; the first rides in the answer, the rest are added after it.
+        remotes: Vec<SocketAddr>,
+        /// Die after the first Send to 192.168.0.0/16, like coturn 4.12.0: keep answering
+        /// CreatePermission with success, relay nothing more.
+        dies_on_private: bool,
+        /// True: only the relayed candidate is local, so every packet goes through the relay.
+        /// False: the host candidate on loopback is local too, and packets to the peer's loopback
+        /// address go straight out of the socket.
+        relay_only: bool,
+        /// The run ends only once each of these has had a Send after the grant.
+        expect: Vec<SocketAddr>,
+        /// Keep listening this long after the end condition first holds.
+        settle: Duration,
+        /// Stop listening after this long whatever happened.
+        limit: Duration,
+    }
+
+    impl FakeRelay {
+        fn loop_438_setup() -> Self {
+            let remote: SocketAddr = "192.0.2.9:41002".parse().unwrap();
+            FakeRelay {
+                relay_addr: "192.0.2.50:49152".parse().unwrap(),
+                remotes: vec![remote],
+                dies_on_private: false,
+                relay_only: true,
+                expect: vec![remote],
+                settle: Duration::ZERO,
+                limit: Duration::from_secs(8),
+            }
+        }
+    }
+
     /// How the fake relay answers its n-th CreatePermission (counted from 1).
     #[derive(Clone, Copy)]
     enum Reply {
@@ -984,6 +1112,13 @@ mod tests {
     /// CreatePermission, and how many Send indications came after the grant. Ends when the
     /// relay has granted, has seen a Send after it and has been quiet for 300 ms, or at 8 s.
     async fn run_against_fake_relay(policy: fn(usize) -> Reply) -> (Vec<SeenPermission>, SeenSends, SocketAddr) {
+        let setup = FakeRelay::loop_438_setup();
+        let remote_addr = setup.remotes[0];
+        let run = run_fake_relay(setup, policy).await;
+        (run.permissions, run.sends, remote_addr)
+    }
+
+    async fn run_fake_relay(setup: FakeRelay, policy: fn(usize) -> Reply) -> RelayRun {
         use crate::webrtc::{build_rtc, build_rtc_relay_only, SessionMode};
         use nullseal_turn::allocate::Credentials;
         use nullseal_turn::attr::{encode_error_code, Attribute};
@@ -994,10 +1129,14 @@ mod tests {
         let server_addr = fake.local_addr().unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_addr = socket.local_addr().unwrap();
-        let relay_addr: SocketAddr = "192.0.2.50:49152".parse().unwrap();
-        let remote_addr: SocketAddr = "192.0.2.9:41002".parse().unwrap();
+        let relay_addr = setup.relay_addr;
+        let remote_addr = setup.remotes[0];
 
-        let (mut rtc, _) = build_rtc_relay_only(local_addr, SessionMode::Online).unwrap();
+        let (mut rtc, _) = if setup.relay_only {
+            build_rtc_relay_only(local_addr, SessionMode::Online).unwrap()
+        } else {
+            build_rtc(local_addr, SessionMode::Online).unwrap()
+        };
         rtc.add_local_candidate(str0m::Candidate::relayed(relay_addr, local_addr, "udp").unwrap());
         let mut api = rtc.sdp_api();
         api.add_channel("nullseal-transfer".to_string());
@@ -1008,6 +1147,9 @@ mod tests {
             .accept_offer(str0m::change::SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap())
             .unwrap();
         rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        for extra in &setup.remotes[1..] {
+            rtc.add_remote_candidate(str0m::Candidate::host(*extra, "udp").unwrap());
+        }
 
         let creds = Credentials { username: "user".into(), password: "pass".into() };
         let control = TurnControl::new(creds, server_addr, "realm", "old", 600, Instant::now());
@@ -1035,17 +1177,34 @@ mod tests {
             let mut buf = vec![0u8; 2048];
             let mut permissions: Vec<SeenPermission> = Vec::new();
             let mut sends = SeenSends::default();
+            let mut send_peers: Vec<SocketAddr> = Vec::new();
+            let mut sends_after_death = 0usize;
+            let mut died = false;
             let mut granted = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let mut done_at: Option<Instant> = None;
+            let deadline = tokio::time::Instant::now() + setup.limit;
             while tokio::time::Instant::now() < deadline {
                 let Ok(Ok((n, from))) = tokio::time::timeout(Duration::from_millis(300), fake.recv_from(&mut buf)).await else {
-                    if granted && sends.after_grant > 0 {
-                        break; // quiet: nothing more is being asked
+                    if let Some(at) = done_at {
+                        if at.elapsed() >= setup.settle {
+                            break; // quiet: nothing more is being asked
+                        }
                     }
                     continue;
                 };
                 let Some(msg) = message::decode(&buf[..n]) else { continue };
                 if msg.class == Class::Indication && msg.method == Method::Send.code() {
+                    let peer = msg.attrs.iter().find_map(|a| if let Attribute::XorPeerAddress(p) = a { Some(*p) } else { None });
+                    if died {
+                        sends_after_death += 1;
+                        continue;
+                    }
+                    if let Some(p) = peer {
+                        send_peers.push(p);
+                        if setup.dies_on_private && matches!(p.ip(), std::net::IpAddr::V4(v4) if v4.octets()[..2] == [192, 168]) {
+                            died = true;
+                        }
+                    }
                     if granted {
                         sends.after_grant += 1;
                     } else if permissions.is_empty() {
@@ -1073,15 +1232,21 @@ mod tests {
                     };
                     fake.send_to(&answer, from).await.unwrap();
                 }
+                if done_at.is_none()
+                    && granted
+                    && sends.after_grant > 0
+                    && setup.expect.iter().all(|e| send_peers.contains(e))
+                {
+                    done_at = Some(Instant::now());
+                }
             }
-            (permissions, sends)
+            RelayRun { permissions, sends, send_peers, sends_after_death, died }
         };
 
-        let (permissions, sends) = tokio::select! {
+        tokio::select! {
             _ = looping => panic!("the loop ended"),
             seen = relay_side => seen,
-        };
-        (permissions, sends, remote_addr)
+        }
     }
 
     /// The relay answers the first CreatePermission with 438 and a fresh nonce, the second with
@@ -1128,6 +1293,139 @@ mod tests {
         );
         assert!(sends.after_grant > 0);
         assert!(sends.while_pending > 0, "Sends are not held back while the permission is pending");
+    }
+
+    // ── No private peer through a public relay (task 295) ──
+
+    /// Nothing is ever sent to these: the packets go to the fake relay on loopback.
+    const PUBLIC_RELAY: &str = "1.1.1.77:49152";
+    const PRIVATE_PEER: &str = "192.168.7.20:41004";
+    const PUBLIC_PEER: &str = "8.8.8.9:41003";
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn setup(relay: &str, remotes: &[&str]) -> FakeRelay {
+        let remotes: Vec<SocketAddr> = remotes.iter().map(|r| addr(r)).collect();
+        FakeRelay {
+            relay_addr: addr(relay),
+            expect: remotes.clone(),
+            remotes,
+            dies_on_private: false,
+            relay_only: true,
+            settle: Duration::ZERO,
+            limit: Duration::from_secs(8),
+        }
+    }
+
+    /// A relay with a public address is never asked to reach a private peer: no CreatePermission,
+    /// no Send indication, whatever ICE tries.
+    #[tokio::test]
+    async fn a_public_relay_is_not_asked_for_a_permission_or_a_send_to_a_private_peer() {
+        let mut run = setup(PUBLIC_RELAY, &[PRIVATE_PEER]);
+        run.expect = vec![];
+        run.limit = Duration::from_secs(3);
+        let seen = run_fake_relay(run, |_| Reply::Success).await;
+
+        assert!(seen.permissions.is_empty(), "no CreatePermission for 192.168.x.x: {:?}", seen.permissions.iter().map(|p| p.peer).collect::<Vec<_>>());
+        assert!(seen.send_peers.is_empty(), "no Send indication for 192.168.x.x: {:?}", seen.send_peers);
+    }
+
+    /// Same run with a second, public peer: it still gets its permission and its packets, and
+    /// the private one gets nothing.
+    #[tokio::test]
+    async fn a_public_peer_next_to_a_private_one_still_gets_its_permission_and_its_packets() {
+        let mut run = setup(PUBLIC_RELAY, &[PRIVATE_PEER, PUBLIC_PEER]);
+        run.expect = vec![addr(PUBLIC_PEER)];
+        run.settle = Duration::from_millis(1500);
+        let seen = run_fake_relay(run, |_| Reply::Success).await;
+
+        let permitted: Vec<SocketAddr> = seen.permissions.iter().map(|p| p.peer).collect();
+        assert!(permitted.contains(&addr(PUBLIC_PEER)), "the public peer is permitted: {permitted:?}");
+        assert!(seen.send_peers.contains(&addr(PUBLIC_PEER)), "the public peer gets Send indications");
+        assert!(seen.sends.after_grant > 0);
+        assert!(!permitted.contains(&addr(PRIVATE_PEER)), "the private peer is not permitted: {permitted:?}");
+        assert!(!seen.send_peers.contains(&addr(PRIVATE_PEER)), "the private peer gets no Send: {:?}", seen.send_peers);
+    }
+
+    /// A relay that dies like coturn 4.12.0 after one packet to 192.168.x.x never gets that
+    /// packet and keeps taking the public peer's CreatePermission and Send indications. The
+    /// fake relay forwards nothing, so nothing connects here (end to end is waived).
+    #[tokio::test]
+    async fn a_relay_that_dies_on_a_192_168_packet_never_gets_one_and_keeps_taking_the_public_peers_packets() {
+        let mut run = setup(PUBLIC_RELAY, &[PRIVATE_PEER, PUBLIC_PEER]);
+        run.dies_on_private = true;
+        run.expect = vec![addr(PUBLIC_PEER)];
+        run.settle = Duration::from_millis(1500);
+        let seen = run_fake_relay(run, |_| Reply::Success).await;
+
+        assert!(!seen.died, "the relay was sent a packet for 192.168.x.x and died");
+        assert_eq!(seen.sends_after_death, 0);
+        assert!(seen.send_peers.contains(&addr(PUBLIC_PEER)), "relay to peer works: {:?}", seen.send_peers);
+        assert!(seen.permissions.iter().any(|p| p.peer == addr(PUBLIC_PEER)));
+    }
+
+    /// One verbose line names the skipped peer, however many packets for it are dropped.
+    #[tokio::test]
+    async fn a_skipped_private_peer_is_named_in_one_verbose_line() {
+        let _ = crate::commands::log::take_captured();
+        let mut run = setup(PUBLIC_RELAY, &[PRIVATE_PEER, PUBLIC_PEER]);
+        run.expect = vec![addr(PUBLIC_PEER)];
+        run.settle = Duration::from_millis(2500);
+        let _ = run_fake_relay(run, |_| Reply::Success).await;
+
+        let lines = crate::commands::log::take_captured();
+        let named: Vec<&String> = lines.iter().filter(|l| l.contains("192.168.7.20:41004")).collect();
+        assert_eq!(named.len(), 1, "one line for the skipped peer: {named:?}");
+        assert!(named[0].contains("not tried through the relay"), "{}", named[0]);
+        assert!(
+            !lines.iter().any(|l| l.contains("8.8.8.9")),
+            "the public peer is not reported as skipped: {lines:?}"
+        );
+    }
+
+    /// Brief test 6 at loop level: with a public relay in place, a packet from the host
+    /// candidate to a private address (here the peer's loopback socket) still goes straight out
+    /// of the socket, and the relay is not asked for a permission for it.
+    #[tokio::test]
+    async fn a_direct_send_to_a_private_peer_still_goes_out_while_a_public_relay_is_in_use() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut run = setup(PUBLIC_RELAY, &[]);
+        run.remotes = vec![peer_addr];
+        run.expect = vec![];
+        run.relay_only = false;
+        run.limit = Duration::from_secs(3);
+        let seen = run_fake_relay(run, |_| Reply::Success).await;
+
+        let mut buf = [0u8; 2048];
+        let got = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf)).await;
+        assert!(matches!(got, Ok(Ok((n, _))) if n > 0), "the peer socket got a datagram directly: {got:?}");
+        assert!(
+            !seen.permissions.iter().any(|p| p.peer == peer_addr),
+            "the relay is not asked for a permission for a direct send"
+        );
+        assert!(!seen.send_peers.contains(&peer_addr), "no Send indication for it");
+    }
+
+    async fn a_private_peer_is_still_served_through(relay: &str) {
+        let seen = run_fake_relay(setup(relay, &[PRIVATE_PEER]), |_| Reply::Success).await;
+        let permitted: Vec<SocketAddr> = seen.permissions.iter().map(|p| p.peer).collect();
+        assert!(permitted.contains(&addr(PRIVATE_PEER)), "CreatePermission still goes out via {relay}: {permitted:?}");
+        assert!(seen.send_peers.contains(&addr(PRIVATE_PEER)), "Send still goes out via {relay}");
+    }
+
+    /// The local test stack: a relay on loopback is not public, so the rule is off.
+    #[tokio::test]
+    async fn a_loopback_relay_still_serves_a_private_peer() {
+        a_private_peer_is_still_served_through("127.0.0.1:49152").await;
+    }
+
+    /// A relay on a private network is not public either.
+    #[tokio::test]
+    async fn a_relay_in_10_x_still_serves_a_private_peer() {
+        a_private_peer_is_still_served_through("10.1.2.3:49152").await;
     }
 
     /// "event loop closed" is said when the loop is gone, and only then.

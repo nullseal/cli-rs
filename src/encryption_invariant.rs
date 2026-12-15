@@ -2504,32 +2504,38 @@ mod control_plane {
         assert_nothing_derived_from_the_password(&run.frames, PASSWORD, "the confirmation");
     }
 
-    /// The recipient cannot save (the output place is a file, not a folder): it ends with the error and
-    /// sends NO confirmation frame (a confirmation before the save would be on the tap), and the
-    /// sender, which got none, does not say "Transfer complete." (it has retried by then, or still
-    /// waits: the recipient's end is what this test waits for).
+    /// The recipient cannot save: a zip share whose folder name is taken by a regular file inside `-o`,
+    /// so the zip is saved and then the extraction is refused (task 296: a `-o` that is unusable from
+    /// the start is now refused before anything is requested, so this failure is one the check cannot
+    /// see). It ends with the error and sends NO confirmation frame (a confirmation before the save
+    /// would be on the tap), the End frame did cross the channel (the whole transfer ran), and the
+    /// sender, which got no confirmation, does not say "Transfer complete." (it has retried by then,
+    /// or still waits: the recipient's end is what this test waits for).
     #[tokio::test(flavor = "current_thread")]
     async fn a_p2p_recipient_that_cannot_save_the_file_sends_no_confirmation() {
         let core = start("k7m9xq", relay()).await;
         let src_dir = tempfile::Builder::new().prefix("src-").tempdir().unwrap();
-        let not_a_folder = src_dir.path().join("not-a-folder");
-        std::fs::write(&not_a_folder, b"x").unwrap();
-        let file = src_dir.path().join("note.txt");
-        std::fs::write(&file, SECRET_BODY).unwrap();
+        let shared = src_dir.path().join("proj");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("note.txt"), SECRET_BODY).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("proj"), b"x").unwrap();
         let (sender_lines, recipient_lines) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
         let (mut sender_log, mut recipient_log) = (recorder(&sender_lines), recorder(&recipient_lines));
         let _ = crate::commands::display::take_captured();
         dc_tap::start();
-        let sender = share::run_p2p_unchecked(file.to_str().unwrap(), PASSWORD, "file", core.url.clone(), &mut sender_log);
+        let sender = share::run_p2p_unchecked(shared.to_str().unwrap(), PASSWORD, "zip", core.url.clone(), &mut sender_log);
         let recipient = async {
             session_created(&core).await;
-            get::run("k7m-9xq", Some(PASSWORD.to_owned()), &mut String::new, Some(not_a_folder.to_str().unwrap().to_owned()), Some(core.url.clone()), false, ExtractOpts::default(), &mut recipient_log).await
+            get::run("k7m-9xq", Some(PASSWORD.to_owned()), &mut String::new, Some(out.path().to_str().unwrap().to_owned()), Some(core.url.clone()), false, ExtractOpts::default(), &mut recipient_log).await
         };
         let got = tokio::time::timeout(Duration::from_secs(120), first_or_panic(recipient, sender, "the sender ENDED before the recipient failed to save"))
             .await
             .expect("the recipient ends");
         let frames = dc_tap::take();
-        assert!(got.is_err(), "nothing could be saved");
+        let why = got.expect_err("nothing could be extracted").to_string();
+        assert!(why.contains("The received archive was kept at"), "the extraction was refused after the zip was saved: {why}");
+        assert!(frames.iter().any(|(binary, b)| *binary && b[0] == crate::p2p::codec::FRAME_END), "the End frame crossed the channel: the whole transfer ran");
         assert!(confirmation_frames(&frames).is_empty(), "no confirmation: the content was not safe");
         assert!(!crate::commands::display::take_captured().iter().any(|l| l.contains("Transfer complete.")), "the sender did not complete");
         let events: Vec<String> = core.signals.lock().unwrap().iter().map(|s| s.event.clone()).collect();
@@ -4128,6 +4134,52 @@ mod control_plane {
         run.insert(0, sig("raw", "p2p:integrity", vec![json!({"checksum": "x"})]));
         assert_exact(&run, expected_sender(), expected_recipient());
     }
+
+    // ── task 296: a missing -o is made before the first request, on every path ──
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_p2p_file_lands_in_an_output_folder_that_did_not_exist() {
+        let src = tempfile::Builder::new().prefix("src-").tempdir().unwrap();
+        let file = src.path().join("note.txt");
+        std::fs::write(&file, SECRET_BODY).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let missing = dest.path().join("new/deeper");
+        let run = run_tapped(relay(), "file", file.to_str().unwrap(), Some(missing.to_str().unwrap().to_owned())).await;
+        assert_eq!(std::fs::read(missing.join("note.txt")).unwrap(), SECRET_BODY);
+        assert_eq!(confirmation_frames(&run.frames).len(), 1, "one confirmation");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_p2p_folder_lands_in_an_output_folder_that_did_not_exist() {
+        let src = tempfile::Builder::new().prefix("src-").tempdir().unwrap();
+        let shared = src.path().join("proj");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("a.txt"), SECRET_BODY).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let missing = dest.path().join("new");
+        let run = run_tapped(relay(), "zip", shared.to_str().unwrap(), Some(missing.to_str().unwrap().to_owned())).await;
+        assert_eq!(std::fs::read(missing.join("proj/a.txt")).unwrap(), SECRET_BODY);
+        assert_eq!(confirmation_frames(&run.frames).len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_p2p_sync_into_a_missing_two_level_output_folder_still_works() {
+        let src = tempfile::Builder::new().prefix("src-").tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), SECRET_BODY).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let missing = dest.path().join("new/deeper");
+        let _ = run_tapped(relay(), "sync", src.path().to_str().unwrap(), Some(missing.to_str().unwrap().to_owned())).await;
+        let mut found = Vec::new();
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() { walk(&p, found) } else { found.push(p.file_name().unwrap().to_string_lossy().into_owned()) }
+            }
+        }
+        walk(&missing, &mut found);
+        assert_eq!(found, ["a.txt"], "synced, and the write check left nothing");
+    }
+
 }
 
 // ── 7. The `--local` recipient, through the embedded relay (task 103) ───────
@@ -4526,18 +4578,22 @@ mod local_relay {
         }
     }
 
-    /// A name the recipient accepts but cannot write (its output folder is missing): the recipient
-    /// reports the I/O error, nothing was refused, and (task 166) the sender is NOT told "complete":
-    /// the sealed `Done` means "saved", so it ends unconfirmed.
+    /// A name the recipient accepts but cannot save (task 296: a missing output folder is made now, so
+    /// the failure is an extraction the check cannot see, a regular file named like the folder inside
+    /// `-o`): the recipient reports the error, nothing was refused, and (task 166) the sender is NOT
+    /// told "complete": the sealed `Done` means "saved", so it ends unconfirmed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_local_recipient_that_accepts_the_name_but_cannot_write_reports_the_io_error() {
-        let parent = tempfile::tempdir().unwrap();
-        let missing = parent.path().join("no-such-folder");
-        let run = tapped_local_transfer("fine.txt", b"offered", PASSWORD, &missing, false).await;
+        let work = tempfile::tempdir().unwrap();
+        let zip = packed_proj(work.path());
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("proj"), b"x").unwrap();
+        let run = tapped_local_transfer_as("proj.zip", crate::archive::FOLDER_MIME, &zip, PASSWORD, out.path(), false).await;
         let got = run.got.as_ref().unwrap_err().to_string();
         assert!(!got.contains("Refused the received file name"), "{got}");
+        assert!(got.contains("The received archive was kept at"), "the extraction was refused after the zip was saved: {got}");
         assert_eq!(run.sent.as_ref().unwrap_err().to_string(), crate::commands::local_tcp::unconfirmed_error());
-        assert!(!missing.exists());
+        assert_eq!(std::fs::read(out.path().join("proj")).unwrap(), b"x");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4573,6 +4629,40 @@ mod local_relay {
             ("the password", PASSWORD.as_bytes().to_vec()),
             ("the wrong password", wrong.as_bytes().to_vec()),
         ]);
+    }
+
+    // ── task 296: a missing -o is made before the first request, on --local ──
+
+    /// The zip bytes of a folder `proj` (readme.txt) as a folder share sends them.
+    fn packed_proj(work: &std::path::Path) -> Vec<u8> {
+        let folder = work.join("proj");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("readme.txt"), b"read me").unwrap();
+        let zip = work.join("fixture.zip");
+        crate::archive::pack(&folder, &zip).unwrap();
+        std::fs::read(&zip).unwrap()
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_local_file_lands_in_an_output_folder_that_did_not_exist() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("new/deeper");
+        let run = tapped_local_transfer("note.txt", b"offered", PASSWORD, &missing, true).await;
+        run.got.as_ref().unwrap();
+        run.sent.as_ref().unwrap();
+        assert_eq!(std::fs::read(missing.join("note.txt")).unwrap(), b"offered");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_local_folder_lands_in_an_output_folder_that_did_not_exist() {
+        let work = tempfile::tempdir().unwrap();
+        let zip = packed_proj(work.path());
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("new");
+        let run = tapped_local_transfer_as("proj.zip", crate::archive::FOLDER_MIME, &zip, PASSWORD, &missing, true).await;
+        run.got.as_ref().unwrap();
+        assert_eq!(std::fs::read(missing.join("proj/readme.txt")).unwrap(), b"read me");
     }
 }
 

@@ -320,3 +320,56 @@ async fn manage_with_no_server_at_all_exits_one_with_the_unset_message_and_conta
     // find a server some other way, the fake would see it.
     assert!(seen(&fake).await.is_empty(), "nothing reached the fake");
 }
+
+/// Task 296: a one-time file share `note.txt` holding `top secret`, on a fake core.
+async fn file_core() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/shares/{ID}/access")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "shareId": ID, "expiresAt": null, "oneTimeRead": true,
+            "proofMetadata": {"salt": B64.encode(PROOF_SALT), "iterations": ITERATIONS, "kdf": "PBKDF2"}
+        })))
+        .mount(&server)
+        .await;
+    let header = format!(r#"{{"contentType":"file","shareId":"{ID}","filename":"note.txt","mimeType":"text/plain"}}"#);
+    let (payload, metadata) = sealed(&envelope(&header, b"top secret"), PASSWORD);
+    Mock::given(method("POST"))
+        .and(path(format!("/shares/{ID}/open")))
+        .and(body_partial_json(json!({"proof": proof_of(PASSWORD)})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "encryptedPayload": payload, "encryptionMetadata": metadata, "contentType": "file", "oneTimeRead": true,
+            "fileMetadata": {"filename": "note.txt", "mimeType": "text/plain", "size": 10, "extension": ".txt"}
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Task 296 (inventory row 120): `-o` is a folder that does not exist, two levels deep. The binary
+/// makes it, saves the file in it, exits 0, and leaves nothing else there.
+#[tokio::test]
+async fn get_into_a_missing_folder_saves_the_file_and_exits_zero() {
+    let server = file_core().await;
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("new/deeper");
+    let out = nullseal(&server, &["get", ID, "-p", PASSWORD, "-o", target.to_str().unwrap()]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(std::fs::read(target.join("note.txt")).unwrap(), b"top secret");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1, "the write check left nothing");
+}
+
+/// Task 296: `-o` is a file. The binary stops before its first request: exit 1, the sentence, no
+/// request at all, so the one-time share is still there.
+#[tokio::test]
+async fn get_with_an_output_that_is_a_file_exits_one_and_makes_no_request() {
+    let server = file_core().await;
+    let parent = tempfile::tempdir().unwrap();
+    let file = parent.path().join("a-file");
+    std::fs::write(&file, b"keep me").unwrap();
+    let out = nullseal(&server, &["get", ID, "-p", PASSWORD, "-o", file.to_str().unwrap()]).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("is a file, not a folder. Choose another -o. Nothing was received."), "{}", stderr(&out));
+    assert!(seen(&server).await.is_empty(), "no request, not even the access check");
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+}

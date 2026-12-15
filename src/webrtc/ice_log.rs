@@ -18,11 +18,11 @@
 //! rode out in the SDP, and which pair (if any) won. Everything is emitted
 //! through `commands::log::event`, i.e. `--verbose` only.
 //!
-//! A third failure mode was added by task 075: **candidates that were exchanged
-//! but can never carry a packet.** A `127.0.0.1` candidate advertised to a
-//! *remote* peer is the case that bit us — the relay's kernel refused to forward
-//! to it (`udp send: Operation not permitted`) and the CLI said nothing, so the
-//! diagnosis had to come from the operator's coturn log. [`format_send_failure`]
+//! A third failure mode was added by task 075: **candidates that can never carry a
+//! packet.** The remote peer's `127.0.0.1` was the first suspect, but a TURN relay
+//! refuses it with 403 before it sends anything; the relay's
+//! `udp send: Operation not permitted` comes from a private address such as
+//! 192.168.x.x that the relay's host refuses (task 295). [`format_send_failure`]
 //! and [`describe_turn_failure`] give the client its own view of that: the UDP
 //! sends the OS refused, and the error responses the relay sent back.
 //!
@@ -162,6 +162,15 @@ pub fn format_send_failure(route: &str, destination: SocketAddr, err: &std::io::
     format!(
         "ICE send FAILED ({route}) to {destination}: {err} — packets for this \
          candidate are not leaving this host."
+    )
+}
+
+/// The one `--verbose` line for a peer whose private address is not tried through a public
+/// relay (task 295). Said once per peer, however many packets for it are dropped.
+pub fn format_private_peer_skipped(peer: SocketAddr) -> String {
+    format!(
+        "ICE peer {peer} has a private address; it is not tried through the relay, \
+         because the relay's host cannot reach it and may close the relay for it"
     )
 }
 
@@ -364,6 +373,13 @@ mod tests {
         );
         assert!(direct.contains("(direct)"));
         assert!(direct.contains("192.168.1.7:49812"));
+    }
+
+    #[test]
+    fn the_skipped_private_peer_line_names_the_peer() {
+        let line = format_private_peer_skipped("192.168.7.20:41004".parse().unwrap());
+        assert!(line.contains("192.168.7.20:41004"), "{line}");
+        assert!(line.contains("not tried through the relay"), "{line}");
     }
 
     #[test]

@@ -152,6 +152,24 @@ async fn a_file_arrives_byte_for_byte_with_its_name_in_the_output_directory() {
     assert_eq!(sender.finish().await.0, Some(0));
 }
 
+/// Task 296 (inventory row 120): `-o` does not exist, two levels deep. The recipient makes it, the
+/// file arrives, and both ends exit 0 (the sender gets its `Done`).
+#[tokio::test]
+async fn a_file_arrives_in_an_output_folder_that_did_not_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("report.bin");
+    let bytes = payload(64 * 1024 + 5);
+    std::fs::write(&input, &bytes).unwrap();
+    let out_dir = dir.path().join("new/deeper");
+
+    let sender = Share::start(&["share", input.to_str().unwrap(), "--file", "-p", PASSWORD, "--local", "-a", "127.0.0.1"]).await;
+    let (code, _, stderr) = get(&sender.address, &["-p", PASSWORD, "-o", out_dir.to_str().unwrap()]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(std::fs::read(out_dir.join("report.bin")).unwrap(), bytes);
+    let (sender_code, sender_out) = sender.finish().await;
+    assert_eq!(sender_code, Some(0), "{sender_out}");
+}
+
 #[tokio::test]
 async fn a_file_whose_name_the_recipient_would_refuse_is_refused_by_the_sender_before_any_listener() {
     // Tasks 144 and 158: a backslash (or a colon, a device name, ...) is a legal file

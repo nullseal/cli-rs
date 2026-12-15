@@ -115,8 +115,11 @@ pub enum LoopEvent {
 /// - [`SessionMode::Online`] — server-signalled `--p2p` sessions. The peer is
 ///   somewhere else on the internet, so our `127.0.0.1` can only ever resolve to
 ///   **its own** loopback: a wasted candidate pair, and — with a TURN relay in
-///   the path — a request that the relay forward to `127.0.0.1`, which the relay
-///   host's kernel refuses (`udp send: Operation not permitted`, task 075).
+///   the path — a request that the relay forward to `127.0.0.1`, which a TURN
+///   server such as coturn refuses with 403 before it sends anything (task 075).
+///   (The relay-side line `udp send: Operation not permitted` comes from a private
+///   address such as 192.168.x.x that the relay's host refuses; the event loop does not
+///   ask a public relay for those, task 295.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
     /// Same machine / same LAN — advertise the loopback candidate.
@@ -197,8 +200,8 @@ fn build_rtc_inner(
 
         // Local sessions only. On an online session the peer is remote, so a
         // `127.0.0.1` candidate points at *its* loopback, never at us — and a
-        // TURN relay asked to forward there is refused by the relay host's
-        // kernel (`udp send: Operation not permitted`). See `SessionMode`.
+        // TURN relay asked to forward there is refused with 403 before it sends
+        // anything. See `SessionMode`.
         if mode.advertises_loopback() {
             if let Some(lo) = loopback_candidate_addr(local_addr) {
                 if let Ok(c) = Candidate::host(lo, "udp") {
@@ -401,8 +404,8 @@ mod tests {
     #[test]
     fn online_session_never_advertises_loopback() {
         // Task 075: a remote peer can only ever probe its OWN loopback with this,
-        // and a TURN relay asked to forward to 127.0.0.1 is refused by the relay
-        // host's kernel ("udp send: Operation not permitted").
+        // and a TURN relay asked to forward to 127.0.0.1 is refused with 403 before
+        // it sends anything.
         let gathered = described("192.168.1.50:54321", SessionMode::Online);
         assert_eq!(gathered, vec!["host udp 192.168.1.50:54321"]);
         assert!(

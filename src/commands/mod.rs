@@ -150,6 +150,52 @@ fn deduplicate_within(path: std::path::PathBuf, max_copies: u32) -> anyhow::Resu
     )
 }
 
+/// How many probe names [`prepare_output_dir`] tries before giving up.
+const PROBE_TRIES: u32 = 1000;
+
+/// Task 296: make `-o` usable before the first request of a `get`, so a missing,
+/// unwritable or non-folder `-o` is found while the share is still intact and not
+/// after the one-time read. With no `-o` nothing is checked.
+///
+/// Creates the folder with every missing parent (`create_dir_all`, as `--sync`
+/// does, so a `-o` that is a link to a folder keeps working), then creates and
+/// removes a hidden empty file to prove it can be written. A probe name that is
+/// already taken is skipped and never removed.
+pub fn prepare_output_dir(dir: Option<&str>) -> anyhow::Result<()> {
+    match dir {
+        Some(d) => prepare_output_dir_with(std::path::Path::new(d), PROBE_TRIES),
+        None => Ok(()),
+    }
+}
+
+fn prepare_output_dir_with(dir: &std::path::Path, probe_tries: u32) -> anyhow::Result<()> {
+    let shown = crate::transfer::engine::escape_path(dir);
+    if std::fs::metadata(dir).is_ok_and(|m| !m.is_dir()) {
+        anyhow::bail!("\"{shown}\" is a file, not a folder. Choose another -o. Nothing was received.");
+    }
+    std::fs::create_dir_all(dir).map_err(|e| {
+        anyhow::anyhow!("Cannot create the output folder \"{shown}\": {e}. Nothing was received.")
+    })?;
+    let cannot_save = |e: &dyn std::fmt::Display| {
+        anyhow::anyhow!("Cannot save files in the output folder \"{shown}\": {e}. Nothing was received.")
+    };
+    for n in 0..probe_tries {
+        let probe = dir.join(format!(".nullseal-probe-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                // The folder took a new file, which is all the check is for; a
+                // probe that cannot be removed again is left, not an error.
+                let _ = std::fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(cannot_save(&e)),
+        }
+    }
+    Err(cannot_save(&"no free name for the write check"))
+}
+
 /// Human display for a server size limit (task 056): exact MiB/KiB multiples
 /// render as whole numbers ("10 MB", "512 KB") so the common case reads like
 /// the product copy; anything else falls back to `format_size`.
@@ -317,6 +363,88 @@ mod tests {
             (0, "0 B"),
         ] {
             assert_eq!(format_limit(bytes), want, "{bytes}");
+        }
+    }
+
+    // ── prepare_output_dir (task 296) ────────────────────────────────────────
+
+    #[test]
+    fn with_no_output_folder_nothing_is_checked() {
+        prepare_output_dir(None).unwrap();
+    }
+
+    #[test]
+    fn a_missing_output_folder_is_made_with_its_parents_and_left_empty() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("a/b");
+        prepare_output_dir(dir.to_str()).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the write check leaves nothing");
+        prepare_output_dir(dir.to_str()).unwrap();
+    }
+
+    #[test]
+    fn an_output_path_that_is_a_file_is_refused_and_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("f");
+        std::fs::write(&file, b"keep").unwrap();
+        let err = prepare_output_dir(file.to_str()).unwrap_err().to_string();
+        assert!(err.ends_with("is a file, not a folder. Choose another -o. Nothing was received."), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_file_on_the_path_stops_the_creation() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("f");
+        std::fs::write(&file, b"keep").unwrap();
+        let err = prepare_output_dir(file.join("x").to_str()).unwrap_err().to_string();
+        assert!(err.starts_with("Cannot create the output folder \"") && err.ends_with("Nothing was received."), "{err}");
+    }
+
+    #[test]
+    fn a_path_in_the_message_is_shown_escaped() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("a\u{1b}b");
+        std::fs::write(&file, b"keep").unwrap();
+        let err = prepare_output_dir(file.to_str()).unwrap_err().to_string();
+        assert!(!err.contains('\u{1b}') && err.contains("\\u{1b}"), "{err}");
+    }
+
+    #[test]
+    fn a_taken_probe_name_is_skipped_never_removed_and_running_out_of_names_is_an_error() {
+        let t = tempfile::tempdir().unwrap();
+        let taken = t.path().join(format!(".nullseal-probe-{}-0", std::process::id()));
+        std::fs::write(&taken, b"not yours").unwrap();
+        prepare_output_dir_with(t.path(), 2).unwrap();
+        assert_eq!(std::fs::read(&taken).unwrap(), b"not yours");
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
+        let err = prepare_output_dir_with(t.path(), 1).unwrap_err().to_string();
+        assert!(err.starts_with("Cannot save files in the output folder \"") && err.ends_with("Nothing was received."), "{err}");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"not yours");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_or_made_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let locked = t.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root = std::fs::write(locked.join("p"), b"x").is_ok();
+        let existing = prepare_output_dir(locked.to_str());
+        let made = prepare_output_dir(locked.join("new").to_str());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            // Permission bits do not bind root: both calls succeed (as `safe_dir.rs` asserts).
+            existing.unwrap();
+            made.unwrap();
+            assert!(locked.join("new").is_dir());
+        } else {
+            assert!(existing.unwrap_err().to_string().starts_with("Cannot save files in the output folder"));
+            assert!(made.unwrap_err().to_string().starts_with("Cannot create the output folder"));
+            assert!(!locked.join("new").exists());
         }
     }
 }

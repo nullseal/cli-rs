@@ -144,7 +144,11 @@ pub async fn run(
 
     // Where the argument goes (pure: `get_route::route`), then dispatch. A code
     // of a length no share or session has is refused here, with no request.
-    match crate::get_route::route(parse_share_url(&url_or_id)).map_err(|e| anyhow::anyhow!(e))? {
+    let route = crate::get_route::route(parse_share_url(&url_or_id)).map_err(|e| anyhow::anyhow!(e))?;
+    // Task 296: `-o` is made and checked before the first request (a one-time share is
+    // used up by the request that delivers it), whatever the payload turns out to be.
+    super::prepare_output_dir(output_dir.as_deref())?;
+    match route {
         crate::get_route::Route::Server(id) => {
             run_server(&id, password, ask, output_dir.as_deref(), server.as_deref(), extract_opts, log).await
         }
@@ -1156,6 +1160,9 @@ pub async fn run_local(
     if password.len() < MIN_PASSWORD_LEN {
         bail!("Password must be at least {MIN_PASSWORD_LEN} characters.");
     }
+
+    // Task 296: `-o` is made and checked before any connection.
+    super::prepare_output_dir(output_dir.as_deref())?;
 
     // 1. Resolve sender address (via mDNS or explicit)
     let addr = match ip {
@@ -3376,5 +3383,258 @@ mod tests {
         assert_eq!(std::fs::read(a.out.join("proj/mine.txt")).unwrap(), b"mine", "the sibling's file is not pruned");
         assert!(!a.out.join("proj.moved/stale.txt").exists(), "the extracted folder was the one pruned");
         assert!(a.out.join("proj.moved/readme.txt").is_file());
+    }
+
+    // ── task 296: -o is prepared before the first request ────────────────────
+
+    /// True when permission bits do not bind this user (root), as `safe_dir` tests detect it.
+    #[cfg(unix)]
+    fn permissions_do_not_bind_here() -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let free = std::fs::write(t.path().join("probe"), b"x").is_ok();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        free
+    }
+
+    #[tokio::test]
+    async fn a_missing_output_folder_two_levels_deep_is_created_and_the_file_saved_in_it() {
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        let target = a.root.path().join("new/deeper");
+        run("k7m29xqp4tna", "mypassword", Some(target.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(target.join("note.txt")).unwrap(), b"payload");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1, "the file and nothing else");
+    }
+
+    #[tokio::test]
+    async fn a_missing_output_folder_receives_an_extracted_folder_share() {
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        let (server, url) = mock_server().await;
+        mount_folder_share(&server, "fs296001", &zip_bytes, "folderpass", "proj.zip").await;
+        let a = arena();
+        let target = a.root.path().join("new");
+        run("fs296001", "folderpass", Some(target.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(target.join("proj/readme.txt")).unwrap(), b"read me");
+        assert!(!target.join("proj.zip").exists());
+    }
+
+    #[tokio::test]
+    async fn an_output_path_that_is_a_file_makes_no_request() {
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        let target = a.root.path().join("sentinel.txt");
+        let err = run("k7m29xqp4tna", "mypassword", Some(target.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a file, not a folder. Choose another -o. Nothing was received."), "{err}");
+        assert!(seen_paths(&server).await.is_empty(), "no request was made");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_output_folder_that_cannot_be_created_makes_no_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = permissions_do_not_bind_here();
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        let parent = a.root.path().join("locked");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let target = parent.join("new");
+        let result = run("k7m29xqp4tna", "mypassword", Some(target.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector()).await;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            // Permission bits do not bind root: the folder is made and the file saved.
+            result.unwrap();
+            assert_eq!(std::fs::read(target.join("note.txt")).unwrap(), b"payload");
+            return;
+        }
+        let err = result.unwrap_err().to_string();
+        assert!(err.starts_with("Cannot create the output folder \"") && err.ends_with("Nothing was received."), "{err}");
+        assert!(seen_paths(&server).await.is_empty());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_output_folder_that_cannot_be_written_makes_no_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = permissions_do_not_bind_here();
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        std::fs::set_permissions(&a.out, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = run("k7m29xqp4tna", "mypassword", Some(a.dir().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector()).await;
+        std::fs::set_permissions(&a.out, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            // Permission bits do not bind root: the file is saved.
+            result.unwrap();
+            assert_eq!(std::fs::read(a.out.join("note.txt")).unwrap(), b"payload");
+            return;
+        }
+        let err = result.unwrap_err().to_string();
+        assert!(err.starts_with("Cannot save files in the output folder \"") && err.ends_with("Nothing was received."), "{err}");
+        assert!(seen_paths(&server).await.is_empty());
+        assert_eq!(a.listing(), pristine());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_link_as_the_output_folder_makes_no_request_and_creates_nothing_at_its_target() {
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        let gone = a.root.path().join("gone");
+        let link = a.root.path().join("link");
+        std::os::unix::fs::symlink(&gone, &link).unwrap();
+        let err = run("k7m29xqp4tna", "mypassword", Some(link.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Cannot create the output folder \""), "{err}");
+        assert!(seen_paths(&server).await.is_empty());
+        assert!(!gone.exists(), "nothing was made at the link's target");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_folder_as_the_output_folder_still_receives_into_it() {
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        let link = a.root.path().join("link");
+        std::os::unix::fs::symlink(&a.out, &link).unwrap();
+        run("k7m29xqp4tna", "mypassword", Some(link.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(a.out.join("note.txt")).unwrap(), b"payload");
+    }
+
+    #[tokio::test]
+    async fn the_write_check_leaves_nothing_and_never_touches_an_entry_of_its_name() {
+        let (server, url) = mock_server().await;
+        mount_file_share(&server, "k7m29xqp4tna", b"payload", "mypassword", "note.txt").await;
+        let a = arena();
+        let first = a.out.join(format!(".nullseal-probe-{}-0", std::process::id()));
+        std::fs::write(&first, b"not yours").unwrap();
+        run("k7m29xqp4tna", "mypassword", Some(a.dir().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"not yours");
+        let mut names: Vec<String> = std::fs::read_dir(&a.out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [first.file_name().unwrap().to_string_lossy().into_owned(), "note.txt".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_hostile_name_into_a_missing_output_folder_is_still_refused() {
+        let work = tempfile::tempdir().unwrap();
+        let zip_bytes = packed_folder_bytes(work.path());
+        for (id, folder) in [("k7m29xqp4tna", false), ("fs296002", true)] {
+            let (server, url) = mock_server().await;
+            if folder {
+                mount_folder_share(&server, id, &zip_bytes, "mypassword", "../x.zip").await;
+            } else {
+                mount_file_share(&server, id, b"payload", "mypassword", "../x.txt").await;
+            }
+            let a = arena();
+            let target = a.root.path().join("new");
+            let err = run(id, "mypassword", Some(target.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("Refused the received file name"), "{err}");
+            let mut expected = pristine();
+            expected.push("new/".to_owned());
+            expected.sort();
+            assert_eq!(a.listing(), expected, "nothing beside or above -o, nothing in it");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_share_with_a_missing_output_folder_prints_and_creates_the_folder() {
+        // Owner decision 2026-12-15: the rule holds for every payload.
+        let (server, url) = mock_server().await;
+        mount_text_share(&server, "k7m29xqp4tna", b"just text", "mypassword").await;
+        LOGGED.with(|l| l.borrow_mut().clear());
+        let a = arena();
+        let target = a.root.path().join("new");
+        run("k7m29xqp4tna", "mypassword", Some(target.to_str().unwrap().to_owned()), Some(url), false, ExtractOpts::default(), &mut collector())
+            .await
+            .unwrap();
+        assert_eq!(LOGGED.with(|l| l.borrow().clone()), ["just text"]);
+        assert!(target.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_p2p_code_with_an_unusable_output_makes_no_request_and_never_prompts() {
+        let (server, url) = mock_server().await;
+        let a = arena();
+        let target = a.root.path().join("sentinel.txt");
+        let mut asked = false;
+        let err = super::run(
+            "k7m9xq",
+            None,
+            &mut || {
+                asked = true;
+                String::new()
+            },
+            Some(target.to_str().unwrap().to_owned()),
+            Some(url),
+            false,
+            ExtractOpts::default(),
+            &mut collector(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("is a file, not a folder"), "{err}");
+        assert!(!asked, "the password prompt was not reached");
+        assert!(seen_paths(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_receive_with_an_unusable_output_never_connects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let a = arena();
+        let target = a.root.path().join("sentinel.txt");
+        let err = run_local("mypassword", Some(target.to_str().unwrap().to_owned()), Some(addr), ExtractOpts::default(), &mut |_: &str| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a file, not a folder"), "{err}");
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "nothing connected");
+    }
+
+    #[test]
+    fn source_shape_the_output_folder_is_prepared_before_any_request() {
+        let code = production_half();
+        let run_at = code.find("pub async fn run(").expect("run");
+        let run_body = &code[run_at..];
+        let route = run_body.find("get_route::route(").expect("route");
+        let prep = run_body.find("prepare_output_dir(").expect("run prepares -o");
+        let server = run_body.find("run_server(").expect("run_server");
+        let p2p = run_body.find("run_p2p(").expect("run_p2p");
+        assert!(route < prep && prep < server && prep < p2p, "in run: after the route, before either path");
+        let local_at = code.find("pub async fn run_local(").expect("run_local");
+        let local_body = &code[local_at..];
+        let short = local_body.find("password.len() < MIN_PASSWORD_LEN").expect("the length check");
+        let prep = local_body.find("prepare_output_dir(").expect("run_local prepares -o");
+        let discover = local_body.find("discover_addr").expect("discovery");
+        assert!(short < prep && prep < discover, "in run_local: after the length check, before discovery");
     }
 }
