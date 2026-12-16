@@ -12,6 +12,9 @@ if [[ "$BUMP" != "patch" && "$BUMP" != "minor" && "$BUMP" != "major" ]]; then
 fi
 
 # ── Pre-flight checks ───────────────────────────────────────────────────────
+# shellcheck source=scripts/publish-lib.sh
+source "$SCRIPT_DIR/scripts/publish-lib.sh"
+
 for cmd in node npm docker; do
   command -v "$cmd" >/dev/null || { echo "❌ $cmd not found"; exit 1; }
 done
@@ -21,6 +24,9 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
+# The owner publishes from their own machine, logged in with `npm login`.
+publish_check_login "$SCRIPT_DIR" || exit 1
+
 # ── Load release config ──────────────────────────────────────────────────────
 ENV_RELEASE="$SCRIPT_DIR/.env.release.local"
 [[ -f "$ENV_RELEASE" ]] || ENV_RELEASE="$SCRIPT_DIR/.env.release"
@@ -29,17 +35,8 @@ if [[ ! -f "$ENV_RELEASE" ]]; then
   exit 1
 fi
 
-# Read NPM_TOKEN from release file (if not already in env)
-if [[ -z "${NPM_TOKEN:-}" ]]; then
-  NPM_TOKEN=$(grep '^NPM_TOKEN=' "$ENV_RELEASE" | cut -d= -f2- | tr -d '"' | tr -d "'")
-fi
-if [[ -z "${NPM_TOKEN:-}" ]]; then
-  echo "❌ NPM_TOKEN not found in $ENV_RELEASE or environment"
-  exit 1
-fi
-
 # ── Production .env ──────────────────────────────────────────────────────────
-# Copy release config as .env but strip NPM_TOKEN (it's not a build var)
+# Copy release config as .env but drop any token line an old file may still hold
 ENV_FILE="$SCRIPT_DIR/.env"
 grep -v '^NPM_TOKEN=' "$ENV_RELEASE" > "$ENV_FILE"
 echo "✅ Production .env written (from $(basename "$ENV_RELEASE"))"
@@ -128,25 +125,17 @@ echo "✅ All platforms built"
 
 # ── Publish to npm ───────────────────────────────────────────────────────────
 echo ""
+echo "🔎 Checking that every package ships its program..."
+publish_check_contents "$SCRIPT_DIR"
+
+echo ""
 echo "📦 Publishing v$VERSION to npm..."
 echo ""
 
-# Write .npmrc with token (no npm login needed)
-echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$SCRIPT_DIR/.npmrc"
-
-for pkg in linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64; do
-  echo "  Publishing @nullseal/$pkg..."
-  cd "npm/$pkg"
-  npm publish --access public --userconfig "$SCRIPT_DIR/.npmrc"
-  cd "$SCRIPT_DIR"
-done
-
-echo "  Publishing nullseal..."
-cd npm/nullseal
-npm publish --access public --userconfig "$SCRIPT_DIR/.npmrc"
-cd "$SCRIPT_DIR"
-
-rm -f "$SCRIPT_DIR/.npmrc"
+# Five programs, the launcher under the `next` tag, a wait until the five can be
+# downloaded, then `latest`. A failure still restores the dev settings below.
+PUBLISH_RC=0
+publish_release "$SCRIPT_DIR" "$VERSION" || PUBLISH_RC=$?
 
 # ── Git commit & tag ─────────────────────────────────────────────────────────
 # Restore local dev .env
@@ -160,6 +149,12 @@ cd "$SCRIPT_DIR/.."
 # git commit -m "cli: v$VERSION"
 # git tag "cli-v$VERSION"
 # git push && git push --tags
+
+if [ "$PUBLISH_RC" -ne 0 ]; then
+  echo ""
+  echo "❌ nullseal@$VERSION was NOT fully released (see above)"
+  exit "$PUBLISH_RC"
+fi
 
 echo ""
 echo "🚀 Published nullseal@$VERSION"

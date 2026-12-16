@@ -170,8 +170,18 @@ nullseal check server|turn
 
 | Flag | Description |
 |------|-------------|
-| `--pipe` | Machine-friendly: result only on stdout, no logs, exit code signals failure |
+| `--pipe` | Machine-friendly: result only on stdout, no logs, exit code signals failure. For `share` the result is the link, then the owner code (see below) |
 | `--verbose` | Full lifecycle/transport event stream, including ICE diagnostics |
+
+**`share --pipe` in a script.** stdout is the link and then the owner code (an upload), the link alone (`--p2p`, also with `--sync`) or `<ip>:<port>` alone (`--local`, also with `--sync`); stderr is empty. If no link can be built, line 1 is the bare share ID, which `get` accepts.
+
+```bash
+OUT=$(nullseal share "$TEXT" -p "$NULLSEAL_PW" --pipe) || exit 1
+LINK=$(printf '%s\n' "$OUT" | sed -n 1p)
+OWNER=$(printf '%s\n' "$OUT" | sed -n 2p)
+```
+
+With `--p2p` or `--local`, `$( … )` returns only when the transfer has ended; a script that needs the link earlier sends stdout to a file and reads the link from that file.
 
 If `-p` is omitted, you'll be prompted to enter the password interactively. This is recommended to avoid exposing passwords in shell history.
 

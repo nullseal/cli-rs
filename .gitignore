@@ -1,7 +1,9 @@
 dist-test
 test-results
 target
+.npmrc
 npm/*/bin/
+!npm/nullseal/bin/
 .DS_Store
 
 # Env files — ignore every variant (secrets, incl. .env.release), keep safe templates

@@ -146,8 +146,8 @@ pub fn stderr_is_tty() -> bool {
     std::io::stderr().is_terminal()
 }
 
-/// The piped result — the payload (`get`) or share URL (`share`).
-/// Always written to **stdout**, in every mode. This is the only thing Pipe emits.
+/// The piped result of `get` (the payload). Always written to **stdout**.
+/// `share --pipe` writes its lines through `display::write_pipe_text` instead.
 pub fn result(s: &str) {
     #[cfg(test)]
     capture(s.to_owned());

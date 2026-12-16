@@ -173,6 +173,30 @@ fn p2p_session_rows(session_id: &str, p2p_url: &str) -> Vec<(&'static str, Strin
     ]
 }
 
+/// What `--pipe` writes for a share (task 299): line 1, then line 2 if there is one, each ending
+/// in `\n`. No label, colour, box, QR code or blank line.
+fn pipe_share_text(first: &str, second: Option<&str>) -> String {
+    match second {
+        Some(second) => format!("{first}\n{second}\n"),
+        None => format!("{first}\n"),
+    }
+}
+
+/// The upload's pipe text: the link, or the bare ID when no link could be built, then the owner
+/// code.
+fn server_pipe_text(share_id: &str, share_url: Option<&str>, owner_code: &str) -> String {
+    let first = share_url.map_or_else(|| crate::ids::plain_id(share_id), str::to_owned);
+    pipe_share_text(&first, Some(owner_code))
+}
+
+/// Write `text` in one write and flush it. A failure (a closed stdout, `EPIPE`) is ignored: the
+/// share already exists, so the run must still end 0. Never `println!` here: it panics on a
+/// closed pipe (`nullseal share … --pipe | head -1`).
+fn write_pipe_text(out: &mut impl std::io::Write, text: &str) {
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
 /// Every line `print_server_share_result` writes, in order.
 fn server_share_lines(share_id: &str, share_url: Option<&str>, owner_code: &str, manage_url: &str) -> Vec<String> {
     let width = 60;
@@ -201,6 +225,10 @@ pub fn print_server_share_result(
     owner_code: &str,
     manage_url: &str,
 ) {
+    if super::log::is_pipe() {
+        write_pipe_text(&mut std::io::stdout().lock(), &server_pipe_text(share_id, share_url, owner_code));
+        return;
+    }
     emit_all(&server_share_lines(share_id, share_url, owner_code, manage_url));
 }
 
@@ -220,6 +248,10 @@ fn p2p_share_lines(session_id: &str, p2p_url: &str) -> Vec<String> {
 }
 
 pub fn print_p2p_share_result(session_id: &str, p2p_url: &str) {
+    if super::log::is_pipe() {
+        write_pipe_text(&mut std::io::stdout().lock(), &pipe_share_text(p2p_url, None));
+        return;
+    }
     emit_all(&p2p_share_lines(session_id, p2p_url));
 }
 
@@ -244,6 +276,10 @@ fn local_share_lines(addr: &str) -> Vec<String> {
 }
 
 pub fn print_local_share_result(addr: &str) {
+    if super::log::is_pipe() {
+        write_pipe_text(&mut std::io::stdout().lock(), &pipe_share_text(addr, None));
+        return;
+    }
     emit_all(&local_share_lines(addr));
 }
 
@@ -682,5 +718,100 @@ mod tests {
         assert!(!stop.load(std::sync::atomic::Ordering::Relaxed), "still spinning");
         drop(spinner);
         assert!(stop.load(std::sync::atomic::Ordering::Relaxed), "drop stops it");
+    }
+
+    // Task 299, byte-for-byte guard: the non-pipe lines, for fixed inputs, equal what the code at
+    // 6aa74de (v0.19.3) wrote. The fixtures were captured from that untouched code (a throwaway
+    // test wrote `lines.join("\n")` of each builder), then this test was added.
+    #[test]
+    fn the_non_pipe_share_lines_are_byte_identical_to_v0_19_3() {
+        let fixture = |text: &str| text.to_owned();
+        let join = |lines: Vec<String>| lines.join("\n");
+        assert_eq!(
+            join(server_share_lines("k7m9xq2p", Some("https://site.test/s/k7m9xq2p"), "k7m9xq2p@ownersecret", "https://site.test/manage")),
+            fixture(include_str!("../../tests/fixtures/share_lines/server_with_link.txt"))
+        );
+        assert_eq!(
+            join(server_share_lines("k7m9xq2p", None, "k7m9xq2p@ownersecret", "")),
+            fixture(include_str!("../../tests/fixtures/share_lines/server_no_link.txt"))
+        );
+        assert_eq!(
+            join(p2p_share_lines("k7m9xq", "https://site.test/p2p/k7m9xq")),
+            fixture(include_str!("../../tests/fixtures/share_lines/p2p.txt"))
+        );
+        assert_eq!(
+            join(local_share_lines("192.0.2.7:4321")),
+            fixture(include_str!("../../tests/fixtures/share_lines/local.txt"))
+        );
+    }
+
+    // ── task 299: the pipe text ──────────────────────────────────────────────────
+
+    #[test]
+    fn the_pipe_text_is_the_link_and_the_owner_code_for_an_upload() {
+        assert_eq!(
+            server_pipe_text("k7m9xq2p", Some("https://site.test/s/k7m9xq2p"), "k7m9xq2p@ownersecret"),
+            "https://site.test/s/k7m9xq2p\nk7m9xq2p@ownersecret\n"
+        );
+    }
+
+    #[test]
+    fn the_pipe_text_without_a_link_is_the_bare_id_and_the_owner_code() {
+        assert_eq!(server_pipe_text("k7m9xq2p", None, "k7m9xq2p@ownersecret"), "k7m9xq2p\nk7m9xq2p@ownersecret\n");
+        // An ID is never written with a dash.
+        assert_eq!(server_pipe_text("k7m9-xq2p", None, "c"), "k7m9xq2p\nc\n");
+    }
+
+    #[test]
+    fn the_pipe_text_for_p2p_and_local_is_one_line() {
+        assert_eq!(pipe_share_text("https://site.test/p2p/k7m9xq", None), "https://site.test/p2p/k7m9xq\n");
+        assert_eq!(pipe_share_text("https://site.test/sync/k7m9xq", None), "https://site.test/sync/k7m9xq\n");
+        assert_eq!(pipe_share_text("192.0.2.7:4321", None), "192.0.2.7:4321\n");
+    }
+
+    #[test]
+    fn the_pipe_text_has_no_colour_box_label_or_blank_line() {
+        let text = server_pipe_text("k7m9xq2p", Some("https://site.test/s/k7m9xq2p"), "k7m9xq2p@ownersecret");
+        assert!(!text.contains('\x1b') && !text.contains('│') && !text.contains("URL:") && !text.contains("\n\n"));
+        assert!(text.ends_with('\n') && !text.ends_with("\n\n") && text.lines().count() == 2);
+    }
+
+    /// A writer that records what it is given and can refuse it.
+    struct Sink {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+        fail: bool,
+    }
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            if self.fail {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_pipe_text_goes_out_in_one_write_and_is_flushed() {
+        let mut sink = Sink { writes: vec![], flushes: 0, fail: false };
+        write_pipe_text(&mut sink, "link\ncode\n");
+        assert_eq!(sink.writes, vec![b"link\ncode\n".to_vec()]);
+        assert_eq!(sink.flushes, 1);
+    }
+
+    #[test]
+    fn a_failing_stdout_is_ignored_without_a_panic() {
+        let mut sink = Sink { writes: vec![], flushes: 0, fail: true };
+        write_pipe_text(&mut sink, "link\ncode\n");
+        assert_eq!(sink.flushes, 1, "the flush is tried all the same");
     }
 }

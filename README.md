@@ -71,11 +71,21 @@ nullseal check server|turn [options]
 
 | Option | Description |
 |---|---|
-| `--pipe` | Machine-friendly: only the result goes to stdout, no logs; failures signal via exit code (conflicts with `--verbose`) |
+| `--pipe` | Machine-friendly: only the result goes to stdout, no logs; failures signal via exit code (conflicts with `--verbose`). For `share` the result is the link, then the owner code (see below) |
 | `--verbose` | Print the full lifecycle/transport event stream (`· …` lines), including ICE diagnostics |
 | `--stdin` | Read share content from stdin instead of the argument (the positional argument is still required — pass a placeholder, e.g. `nullseal share - --stdin -p hunter2`) |
 
-Default output sits between the two: milestones, the live progress bar, retries, and errors on stderr; the payload or share URL on stdout.
+Default output sits between the two: milestones, the live progress bar, retries, and errors on stderr; the payload on stdout and the share box on stderr.
+
+**`share --pipe` in a script.** stdout is the link and then the owner code (an upload), the link alone (`--p2p`, also with `--sync`) or `<ip>:<port>` alone (`--local`, also with `--sync`); stderr is empty. If no link can be built, line 1 is the bare share ID, which `get` accepts.
+
+```bash
+OUT=$(nullseal share "$TEXT" -p "$NULLSEAL_PW" --pipe) || exit 1
+LINK=$(printf '%s\n' "$OUT" | sed -n 1p)
+OWNER=$(printf '%s\n' "$OUT" | sed -n 2p)
+```
+
+With `--p2p` or `--local`, `$( … )` returns only when the transfer has ended; a script that needs the link earlier sends stdout to a file and reads the link from that file.
 
 ### Share
 
