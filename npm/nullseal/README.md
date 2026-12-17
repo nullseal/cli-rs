@@ -2,7 +2,7 @@
 
 Share secrets, passwords, files, and folders securely from your terminal.
 
-Everything is encrypted on your device before it leaves. The server never sees your data — only you and the person you share with can read it.
+Everything is encrypted on your device before it leaves; only you and the person you share with can read it. The server does see a shared file's name, size and type, and P2P progress signals (see the privacy policy).
 
 ## Install
 
@@ -18,7 +18,7 @@ npx nullseal share "my secret" -p mypassword
 
 ## Why NullSeal?
 
-- **Zero-knowledge** — Your data is encrypted locally before transmission. The server stores only encrypted blobs it cannot read.
+- **Encrypted on your device** — Your data is encrypted locally before transmission. The server stores ciphertext it cannot read; it does see a shared file's name, size and type.
 - **Password-protected** — Every share requires a password. Without it, the content is unreadable — even to us.
 - **One-time read** — Server shares self-destruct after the first read. (From the CLI this is always on; multi-read shares can only be created on the web.)
 - **Auto-expiry** — Shares expire automatically (default 24 hours, max 7 days). Control with `-T/--ttl`.
@@ -102,7 +102,7 @@ nullseal share "top secret" -p mypassword --p2p
 nullseal get https://nullseal.com/p2p/abc123xyz -p mypassword
 ```
 
-P2P transfers happen over an encrypted WebRTC connection. The server only helps the two devices find each other — it never sees the data.
+P2P transfers happen over an encrypted WebRTC connection. The server helps the two devices find each other and never sees the content.
 
 ### Local network transfer
 
@@ -191,7 +191,7 @@ NullSeal is designed so that **no one except the sender and recipient can read t
 
 - Content is encrypted on your device using a password-derived key with 250,000 rounds of key stretching
 - Industry-standard AES-256 encryption with unique random parameters for every share
-- The password never leaves your device — only a one-way proof is sent for P2P verification
+- The password never leaves your device — the server gets only a salted one-way proof, to check the password
 - Server shares are one-time read and auto-expire
 - P2P and LAN transfers are end-to-end encrypted — data flows directly between devices
 - Folder transfers validate every incoming path and abort rather than write outside the destination folder
