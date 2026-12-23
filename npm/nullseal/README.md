@@ -43,11 +43,29 @@ nullseal share "database password: hunter2"
 
 You'll get a secure link and a QR code. Send the link to the recipient through any channel — the content is safe even if the link is intercepted, because the password is required to decrypt.
 
+### Share the clipboard
+
+Copy a text, then:
+
+```bash
+nullseal share --clipboard
+# › Read from the clipboard: 24 characters, 1 line
+# › Password: ********
+```
+
+The text is read before the password prompt and is never shown. Other programs on your computer can read a clipboard, and some send it on.
+
 ### Retrieve a secret
 
 ```bash
 nullseal get https://nullseal.com/s/abc123xyz -p mypassword
+
+# macOS, Windows: put the text on the clipboard instead of showing it
+# (share --clipboard takes the text from the clipboard; get --clipboard puts it there)
+nullseal get https://nullseal.com/s/abc123xyz --clipboard
 ```
+
+Other programs on your computer can read a copied text, and some send it on. The next thing you copy replaces it.
 
 ### Share a file
 
@@ -145,6 +163,7 @@ nullseal check server|turn
 | `--upload` / `--p2p` / `--local` | Transfer mode (`--local` implies `--p2p`) | `--upload` |
 | `-m, --mode` | Mode alias: `upload` \| `p2p` \| `local` | `upload` |
 | `--text` / `--file` / `--pwd` | Content type | `--text` |
+| `--clipboard` | Share the text on the clipboard instead of `<content>` (text or `--pwd`) | — |
 | `--zip` | Pack a directory into one `<folder>.zip` and share that | — |
 | `--sync` | Transfer a directory's files directly, no archive (`--p2p` / `--local` only) | — |
 | `--exclude <PATTERN>` | Exclude files matching a gitignore-style pattern (repeatable) | — |
@@ -165,6 +184,7 @@ nullseal check server|turn
 | `--no-extract` | Keep a received folder share as `<folder>.zip` (ignored on a `--sync` transfer) |
 | `--replace-delete` | Mirror: overwrite same-name files **and** delete files the sender no longer has |
 | `-y, --yes` | Confirm a `--replace-delete` prune whose source list is empty |
+| `--clipboard` | Put a received text on the clipboard instead of printing it (macOS, Windows). If that fails, the text is printed and the exit code is 1 |
 
 ### Global options
 

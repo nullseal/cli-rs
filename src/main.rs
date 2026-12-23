@@ -5,6 +5,7 @@ mod answers;
 mod api;
 mod api_share;
 mod archive;
+mod clipboard;
 mod commands;
 mod crypto;
 mod envelope;
@@ -44,6 +45,7 @@ mod webrtc;
       --text             Share as text (default)
       --file             Share as file
       --pwd              Share as a password-type secret
+      --clipboard        Share the text on the clipboard
       --zip              Pack a directory into one <folder>.zip and share that
                          (all modes; required for folders in upload mode)
       --sync             Transfer a directory's files directly, no archive; unchanged
@@ -69,6 +71,7 @@ mod webrtc;
       --replace-delete   Mirror: overwrite same-name files AND delete files in the
                          destination that the sender no longer has
   -y, --yes              Confirm a --replace-delete prune whose source list is empty
+      --clipboard        Put a received text on the clipboard instead of printing it (macOS, Windows)
 
 \x1b[1;4mManage options:\x1b[0m
   -c, --command <CMD>    Action: replace | destroy
@@ -92,6 +95,7 @@ mod webrtc;
 
 \x1b[1;4mExamples:\x1b[0m
   nullseal share \"hello world\" -p mypass
+  nullseal share --clipboard
   nullseal share \"secret\" -p mypass -T 1h
   nullseal share \"secret\" -p mypass -T never
   nullseal share ./doc.pdf -p mypass --file
@@ -105,6 +109,7 @@ mod webrtc;
   nullseal share \"secret\" -p mypass --local
   nullseal share \"secret\" -p mypass --local -a 192.168.1.5
   nullseal get <URL> -p mypass
+  nullseal get <URL> --clipboard
   nullseal get -p mypass --local
   nullseal manage \"id@secret\" --replace \"new content\" -p mypass
   nullseal manage \"id@secret\" --destroy
@@ -138,7 +143,10 @@ struct Cli {
 enum Commands {
     #[command(about = "Encrypt and share content")]
     Share {
-        content: String,
+        #[arg(required_unless_present = "clipboard")]
+        content: Option<String>,
+        #[arg(long, conflicts_with_all = ["content", "stdin", "file", "zip", "sync"], help = "Share the text on the clipboard")]
+        clipboard: bool,
         #[arg(short, long, help = "Encryption password (prompted if omitted)")]
         password: Option<String>,
         // -- value-based flags --
@@ -201,6 +209,8 @@ enum Commands {
         #[arg(short = 'y', long = "yes",
               help = "Confirm a --replace-delete prune whose source file list is empty")]
         yes: bool,
+        #[arg(long, help = "Put a received text on the clipboard instead of printing it (macOS, Windows)")]
+        clipboard: bool,
     },
     #[command(about = "Replace or destroy a share using an owner code")]
     Manage {
@@ -248,6 +258,35 @@ enum CheckTarget {
         #[arg(short = 's', long = "server", help = "Override the core API base URL (default: CLI_APPS_CORE_URL)")]
         server: Option<String>,
     },
+}
+
+/// The two refusals clap cannot see for `share --clipboard`: a `--stdin` given before the
+/// command, and the `-t` aliases of the conflicting flags.
+fn clipboard_conflict(stdin: bool, content_type: Option<&str>) -> Option<&'static str> {
+    // The type first: `clipboard_args.rs` relies on `--stdin` to refuse if this ever breaks.
+    if matches!(content_type, Some("file" | "zip" | "sync")) {
+        return Some("--clipboard shares a text or a password: -t file, -t zip and -t sync cannot be used with it");
+    }
+    stdin.then_some("--clipboard and --stdin are mutually exclusive")
+}
+
+/// `validate_folder_flags` for a `share` call: a clipboard text is a text there (unless it
+/// is a password), so one that names a folder is shared as it is and never printed.
+#[allow(clippy::too_many_arguments)]
+fn check_folder_flags(
+    clipboard: bool,
+    zip: bool,
+    sync: bool,
+    text: bool,
+    pwd: bool,
+    type_alias: Option<&str>,
+    p2p: bool,
+    local: bool,
+    address: bool,
+    content: &str,
+) -> anyhow::Result<()> {
+    let text = text || (clipboard && !pwd);
+    commands::share::validate_folder_flags(zip, sync, text, pwd, type_alias, p2p, local, address, content)
 }
 
 fn prompt_password() -> String {
@@ -324,6 +363,14 @@ async fn async_main() {
     };
     commands::log::init(verbosity);
 
+    // Before stdin is read: the two refusals clap cannot see.
+    if let Commands::Share { clipboard: true, content_type, .. } = &cli.command {
+        if let Some(sentence) = clipboard_conflict(cli.stdin, content_type.as_deref()) {
+            commands::log::error(sentence);
+            std::process::exit(1);
+        }
+    }
+
     // Read from stdin if --stdin flag is set
     let stdin_content = if cli.stdin {
         use std::io::Read;
@@ -349,12 +396,27 @@ async fn async_main() {
             };
             std::process::exit(code);
         }
-        Commands::Share { content, password, mode, content_type, file, text, pwd, zip, sync, exclude, exclude_from, p2p, upload, local, address, ttl, one_time } => {
-            let content = stdin_content.unwrap_or(content);
-            let password = if pipe_mode {
-                password.unwrap_or_default()
+        Commands::Share { content, clipboard, password, mode, content_type, file, text, pwd, zip, sync, exclude, exclude_from, p2p, upload, local, address, ttl, one_time } => {
+            // A clipboard text is read where stdin's is, before the password is asked for.
+            let (content, password) = if clipboard {
+                let mut system = clipboard::system();
+                let read = clipboard::content_and_password(system.as_mut(), password, pipe_mode, &mut commands::log::step, &mut prompt_password);
+                match read {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        commands::log::error(&e.to_string());
+                        std::process::exit(1);
+                    }
+                }
             } else {
-                password.unwrap_or_else(prompt_password)
+                // clap requires the content when `--clipboard` is absent.
+                let content = stdin_content.unwrap_or_else(|| content.unwrap_or_default());
+                let password = if pipe_mode {
+                    password.unwrap_or_default()
+                } else {
+                    password.unwrap_or_else(prompt_password)
+                };
+                (content, password)
             };
 
             // Validate the -t/--type alias value up front. `zip` and `sync` are
@@ -409,8 +471,8 @@ async fn async_main() {
             // without either flag is a hard error naming both — no auto-detection,
             // no silent fall-back to sharing the path as text. All the combination
             // rules live in share::validate_folder_flags.
-            if let Err(e) = commands::share::validate_folder_flags(
-                zip, sync, text, pwd, content_type.as_deref(), p2p, local, address.is_some(), &content,
+            if let Err(e) = check_folder_flags(
+                clipboard, zip, sync, text, pwd, content_type.as_deref(), p2p, local, address.is_some(), &content,
             ) {
                 commands::log::error(&format!("{e}"));
                 std::process::exit(1);
@@ -532,7 +594,7 @@ async fn async_main() {
 
             commands::manage::run(owner_code, resolved_action, content, password, content_type_flag, None, &mut |s| commands::log::result(s)).await
         }
-        Commands::Get { url, password, output, local, address, no_extract, replace_delete, yes } => {
+        Commands::Get { url, password, output, local, address, no_extract, replace_delete, yes, clipboard } => {
             // Asked for only when a flow needs it (task 120): an upload share is
             // looked up first, so a wait or a missing share never prompts. In pipe
             // mode there is no prompt: an empty password, which the length check refuses.
@@ -543,21 +605,33 @@ async fn async_main() {
             }
             let extract_opts = commands::get::ExtractOpts { no_extract, replace_delete, yes };
 
-            if local {
-                if url.is_some() {
-                    commands::display::warn("Ignoring URL argument — using local transfer.");
+            let mut print = |s: &str| commands::log::result(s);
+            // `out` takes a received text.
+            let get = async |out: &mut dyn FnMut(&str)| {
+                if local {
+                    if url.is_some() {
+                        commands::display::warn("Ignoring URL argument — using local transfer.");
+                    }
+                    commands::get::run_local(password.unwrap_or_else(&mut ask), output, address, extract_opts, out).await
+                } else {
+                    if address.is_some() {
+                        commands::log::error("-a/--address requires --local");
+                        std::process::exit(1);
+                    }
+                    let url = url.unwrap_or_else(|| {
+                        commands::log::error("Missing <URL>. Provide a share URL or use --local for local discovery.");
+                        std::process::exit(1);
+                    });
+                    commands::get::run(url, password, &mut ask, output, None, relay_only, extract_opts, out).await
                 }
-                commands::get::run_local(password.unwrap_or_else(&mut ask), output, address, extract_opts, &mut |s| commands::log::result(s)).await
+            };
+            if clipboard {
+                match clipboard::get_and_copy(clipboard::system().as_mut(), &mut print, get).await {
+                    0 => Ok(()),
+                    code => std::process::exit(code),
+                }
             } else {
-                if address.is_some() {
-                    commands::log::error("-a/--address requires --local");
-                    std::process::exit(1);
-                }
-                let url = url.unwrap_or_else(|| {
-                    commands::log::error("Missing <URL>. Provide a share URL or use --local for local discovery.");
-                    std::process::exit(1);
-                });
-                commands::get::run(url, password, &mut ask, output, None, relay_only, extract_opts, &mut |s| commands::log::result(s)).await
+                get(&mut print).await
             }
         }
     };
@@ -581,5 +655,136 @@ mod tests {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("--sync --local -a 192.168.1.5 \\\n"), "{help}");
         assert!(!help.contains("192.168.1.5:9000"), "{help}");
+    }
+
+    // ── share --clipboard (task 319) ─────────────────────────────────────
+
+    fn parse(args: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(args.split(' '))
+    }
+
+    #[test]
+    fn the_argument_table_of_share_clipboard() {
+        for allowed in [
+            "nullseal share --clipboard",
+            "nullseal share --clipboard --text",
+            "nullseal share --clipboard --pwd",
+            "nullseal share --clipboard -t txt",
+            "nullseal share --clipboard -t pwd",
+            "nullseal share --clipboard -p pw",
+            "nullseal share --clipboard --upload",
+            "nullseal share --clipboard --p2p",
+            "nullseal share --clipboard --local",
+            "nullseal share --clipboard --local -a 127.0.0.1",
+            "nullseal share --clipboard -m p2p",
+            "nullseal share --clipboard -T 1h",
+            "nullseal --pipe share --clipboard",
+            "nullseal share --clipboard --verbose",
+            "nullseal share text",
+            "nullseal --stdin share text",
+        ] {
+            let parsed = parse(allowed);
+            assert!(parsed.is_ok(), "{allowed}: {}", parsed.err().unwrap());
+        }
+        for refused in [
+            "nullseal share text --clipboard",
+            "nullseal share --clipboard text",
+            "nullseal share --clipboard --stdin",
+            "nullseal share --clipboard --file",
+            "nullseal share --clipboard --zip",
+            "nullseal share --clipboard --sync",
+        ] {
+            let err = parse(refused).err().unwrap_or_else(|| panic!("{refused} was accepted"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{refused}: {err}");
+        }
+        assert!(parse("nullseal share --copy").is_err());
+    }
+
+    /// The message a call without content printed before the option existed, character for character.
+    #[test]
+    fn a_share_without_content_says_what_it_said() {
+        let err = parse("nullseal share").err().expect("content is required");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            err.to_string(),
+            "error: the following required arguments were not provided:\n  <CONTENT>\n\nUsage: nullseal share <CONTENT>\n\nFor more information, try '--help'.\n"
+        );
+    }
+
+    #[test]
+    fn the_two_refusals_clap_does_not_see() {
+        assert_eq!(clipboard_conflict(true, None), Some("--clipboard and --stdin are mutually exclusive"));
+        assert_eq!(clipboard_conflict(true, Some("txt")), Some("--clipboard and --stdin are mutually exclusive"));
+        // The type is looked at first (the binary test holds stdin open behind it).
+        assert!(clipboard_conflict(true, Some("file")).unwrap().contains("-t file"));
+        for t in ["file", "zip", "sync"] {
+            assert_eq!(
+                clipboard_conflict(false, Some(t)),
+                Some("--clipboard shares a text or a password: -t file, -t zip and -t sync cannot be used with it"),
+                "{t}"
+            );
+        }
+        // Unknown values keep the message they get today, further on.
+        for t in [None, Some("txt"), Some("pwd"), Some("bogus")] {
+            assert_eq!(clipboard_conflict(false, t), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_clipboard_text_that_names_a_folder_is_a_text() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in [".", dir.path().to_str().unwrap()] {
+            let check = |clipboard, pwd, alias: Option<&str>| check_folder_flags(clipboard, false, false, false, pwd, alias, false, false, false, folder);
+            check(true, false, None).unwrap();
+            check(true, true, None).unwrap();
+            check(true, false, Some("pwd")).unwrap();
+            check(true, false, Some("txt")).unwrap();
+            // As an argument it is still refused.
+            assert!(check(false, false, None).unwrap_err().to_string().contains("is a directory"));
+        }
+    }
+
+    #[test]
+    fn the_help_names_the_clipboard_option() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--clipboard        Share the text on the clipboard\n"), "{help}");
+        assert!(help.contains("  nullseal share --clipboard\n"), "{help}");
+    }
+
+    // ── get --clipboard (tasks 320, 321) ──
+
+    /// In process: on macOS and Windows no test may start the binary with the option.
+    #[test]
+    fn get_clipboard_goes_with_every_option_of_get() {
+        let get = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["nullseal"], args].concat()).map_err(|e| e.kind())?;
+            Ok(matches!(cli.command, Commands::Get { clipboard: true, .. }))
+        };
+        for args in [
+            &["get", "s/k7m29xqp4tna", "--clipboard"][..],
+            &["get", "--clipboard", "--local"],
+            &["get", "--local", "--clipboard", "-a", "127.0.0.1:1", "-p", "made-up-pw"],
+            &["--pipe", "get", "s/k7m29xqp4tna", "--clipboard", "-p", "made-up-pw", "-o", "out"],
+            &["--verbose", "get", "s/k7m29xqp4tna", "--clipboard", "--no-extract", "--replace-delete", "-y"],
+        ] {
+            assert_eq!(get(args), Ok(true), "{args:?}");
+        }
+        assert_eq!(get(&["get", "s/k7m29xqp4tna"]), Ok(false));
+        let unknown = Err(clap::error::ErrorKind::UnknownArgument);
+        assert_eq!(get(&["share", "made-up", "--copy"]), unknown);
+        assert_eq!(get(&["share", "--clipboard", "--copy"]), unknown);
+        assert_eq!(get(&["get", "s/k7m29xqp4tna", "--copy"]), unknown);
+        assert_eq!(get(&["manage", "a@b", "--replace", "x", "--clipboard"]), unknown);
+    }
+
+    #[test]
+    fn the_help_names_the_clipboard_option_of_get() {
+        let help = Cli::command().render_long_help().to_string();
+        let get = &help[help.find("Get options:").unwrap()..help.find("Manage options:").unwrap()];
+        assert!(get.contains("--clipboard        Put a received text on the clipboard instead of printing it (macOS, Windows)\n"), "{get}");
+        assert!(help.contains("  nullseal get <URL> --clipboard\n"), "{help}");
+        // The same line in clap's own help of the command.
+        let clap = Cli::command().find_subcommand_mut("get").unwrap().render_long_help().to_string();
+        assert!(clap.contains("Put a received text on the clipboard instead of printing it (macOS, Windows)"), "{clap}");
     }
 }

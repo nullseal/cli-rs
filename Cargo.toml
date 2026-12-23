@@ -51,6 +51,11 @@ anyhow    = "1"
 
 # Password prompt (masked input)
 rpassword = "7"
+# `share --clipboard` (task 319). Pinned: what a read returns (spaces, CRLF, NUL, copied files)
+# was tried on 3.7.0 (note 318), so a new version is tried again before it is taken. No image
+# features: only text and file lists are read. `wayland-data-control`: without it a Wayland
+# clipboard reads as empty.
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 qr2term = "0.3.3"
 
 # Folder shares (task 051) — pure-Rust zip pack/extract compiled into the binary.
@@ -95,7 +100,8 @@ rustix = { version = "1", features = ["fs"] }
 
 # Task 170 part C: the same, on Windows. Folders are held by handle (`NtCreateFile` relative to the
 # parent's handle, `SetFileInformationByHandle` for rename and delete), a reparse point at any step is
-# refused. Only the calls `src/safe_dir/windows.rs` makes, so only the features they need; version
+# refused. Only the calls `src/safe_dir/windows.rs` makes, and for `get --clipboard` (task 320) the few of
+# `src/clipboard.rs` that arboard does not offer, so only the features they need; version
 # 0.61 is already in Cargo.lock (through mio and tokio), so no package is added.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
@@ -104,8 +110,16 @@ windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
+    "Win32_System_StationsAndDesktops",
 ] }
+
+# Task 320: the macOS write of `get --clipboard`, for the one option arboard does not have ("this device
+# only"). Both are already in Cargo.lock through arboard, so no package is added.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [dev-dependencies]
 # `test-util` (dev-only — it does not reach the shipped binary) gives tests a

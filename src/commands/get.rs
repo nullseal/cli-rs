@@ -323,6 +323,7 @@ pub(crate) mod hold_seen {
     }
 
     pub(crate) fn confirmed() {
+        crate::clipboard::fake::note("confirmed");
         SEEN.with(|s| s.set((Some(Instant::now()), None)));
     }
 
@@ -3636,5 +3637,369 @@ mod tests {
         let prep = local_body.find("prepare_output_dir(").expect("run_local prepares -o");
         let discover = local_body.find("discover_addr").expect("discovery");
         assert!(short < prep && prep < discover, "in run_local: after the length check, before discovery");
+    }
+
+    // ── get --clipboard (task 320) ────────────────────────────────────────────
+
+    use crate::clipboard::{fake, get_and_copy, CopyRefused, WriteError};
+
+    /// What a run of `get --clipboard` left behind.
+    struct Copying {
+        code: i32,
+        printed: Vec<String>,
+        /// Every line of the log and of the status lines, at any verbosity, of this thread.
+        shown: String,
+        events: Vec<&'static str>,
+    }
+
+    /// `get --clipboard` as `main` runs it, over a clipboard in memory.
+    async fn copying(clipboard: &mut fake::Fake, get: impl AsyncFnOnce(&mut dyn FnMut(&str)) -> Result<()>) -> Copying {
+        let _mode = crate::commands::log::hold_normal_mode();
+        copying_in_this_mode(clipboard, get).await
+    }
+
+    async fn copying_in_this_mode(clipboard: &mut fake::Fake, get: impl AsyncFnOnce(&mut dyn FnMut(&str)) -> Result<()>) -> Copying {
+        let _ = (crate::commands::log::take_captured(), crate::commands::display::take_captured(), fake::take_events(), hold_seen::take());
+        let mut printed = Vec::new();
+        let mut print = |s: &str| {
+            fake::note("print");
+            printed.push(s.to_owned());
+        };
+        let code = get_and_copy(clipboard, &mut print, get).await;
+        let shown = [crate::commands::log::take_captured(), crate::commands::display::take_captured()].concat().join("\n");
+        Copying { code, printed, shown, events: fake::take_events() }
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_that_cannot_take_a_text_ends_get_before_the_question_and_before_any_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let core = format!("http://{address}");
+        for refused in [CopyRefused::NotOnLinux, CopyRefused::OverSsh, CopyRefused::CannotOpen] {
+            for link in [Some("s/k7m29xqp4tna"), Some("p2p/k7m9xq"), None] {
+                let mut clipboard = fake::Fake::new();
+                clipboard.refused = Some(refused);
+                let ran = copying(&mut clipboard, async |out: &mut dyn FnMut(&str)| {
+                    let mut ask = || {
+                        fake::note("ask");
+                        "mypassword".to_owned()
+                    };
+                    match link {
+                        Some(link) => super::run(link, None, &mut ask, None, Some(core.clone()), false, ExtractOpts::default(), out).await,
+                        None => run_local(ask(), None, Some(address.clone()), ExtractOpts::default(), out).await,
+                    }
+                });
+                let ran = tokio::time::timeout(std::time::Duration::from_secs(60), ran).await.expect("refused, not waiting");
+                assert_eq!((ran.code, ran.events), (1, vec!["check"]), "{link:?}: nothing asked");
+                assert!(ran.shown.ends_with(&refused.to_string()), "{}", ran.shown);
+                assert!(ran.printed.is_empty());
+                let connected = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+                assert!(connected.is_err(), "{link:?}: something connected");
+            }
+        }
+    }
+
+    /// Every kind of character a copy could change, and a canary no line may hold.
+    const RECEIVED: &str = "  COPY-CANARY\r\n🔑 é\r\n\n";
+    const COUNTS: &str = "Copied to the clipboard: 21 characters, 3 lines";
+    const SHOWN_INSTEAD: &str = "The text could not be copied to the clipboard, so it is shown instead.";
+    const NOTHING_COPIED: &str = "Nothing was copied: --clipboard is for texts.";
+
+    /// The text was copied, byte for byte, and only its counts were shown.
+    fn assert_copied(ran: &Copying, clipboard: &fake::Fake, text: &str) {
+        assert_eq!(ran.code, 0, "{}", ran.shown);
+        assert_eq!(clipboard.holds, text);
+        assert!(ran.printed.is_empty(), "{:?}", ran.printed);
+        assert_eq!(ran.shown.matches("Copied to the clipboard").count(), 1);
+        assert!(!ran.shown.contains("CANARY"), "{}", ran.shown);
+    }
+
+    /// The copy failed: the text was printed once, with one warning, and the exit code is 1.
+    fn assert_shown_instead(ran: &Copying, text: &str) {
+        assert_eq!(ran.code, 1, "{}", ran.shown);
+        assert_eq!(ran.printed, [text]);
+        assert_eq!(ran.shown.matches(SHOWN_INSTEAD).count(), 1, "{}", ran.shown);
+        assert!(!ran.shown.contains("CANARY") && !ran.shown.contains("Copied"), "{}", ran.shown);
+    }
+
+    /// Nothing was copied, said once, and the user's own clipboard was left alone.
+    fn assert_untouched(ran: &Copying, clipboard: &fake::Fake) {
+        assert_eq!(ran.code, 0, "{}", ran.shown);
+        assert_eq!(clipboard.holds, fake::BEFORE);
+        assert!(!ran.events.contains(&"write") && !ran.events.contains(&"clear"), "{:?}", ran.events);
+        assert_eq!(ran.shown.matches("Nothing was copied").count(), 1, "{}", ran.shown);
+        assert!(ran.shown.ends_with(NOTHING_COPIED), "{}", ran.shown);
+        assert!(!ran.shown.contains("CANARY"), "{}", ran.shown);
+    }
+
+    /// `get <upload share> --clipboard`; also how often the share was opened.
+    async fn copying_an_upload(clipboard: &mut fake::Fake, content: &[u8], file: Option<(&str, &str)>, output: Option<String>) -> (Copying, usize) {
+        let (server, url) = mock_server().await;
+        mount_share(&server, "k7m29xqp4tna", content, "mypassword", file).await;
+        let ran = copying(clipboard, async |out: &mut dyn FnMut(&str)| {
+            run("k7m29xqp4tna", "mypassword", output, Some(url), false, ExtractOpts::default(), out).await
+        })
+        .await;
+        let opened = seen_paths(&server).await.iter().filter(|p| p.ends_with("/open")).count();
+        (ran, opened)
+    }
+
+    #[tokio::test]
+    async fn a_received_upload_is_copied_byte_for_byte_and_not_shown() {
+        let mut clipboard = fake::Fake::new();
+        let (ran, opened) = copying_an_upload(&mut clipboard, RECEIVED.as_bytes(), None, None).await;
+        assert_copied(&ran, &clipboard, RECEIVED);
+        assert!(ran.shown.contains(COUNTS), "{}", ran.shown);
+        assert_eq!((ran.events, opened), (vec!["check", "write"], 1));
+    }
+
+    /// A password-type secret is sealed as such, and copied like a text.
+    #[tokio::test]
+    async fn a_received_password_secret_is_copied() {
+        let (server, url) = mock_server().await;
+        let id = "k7m29xqp4tna";
+        let sealed = crate::envelope::build(&crate::envelope::Kind::of_upload("password", None), id, RECEIVED.as_bytes()).unwrap();
+        mount_share_sealing(&server, id, &sealed, RECEIVED.len(), "mypassword", "password", None).await;
+        let mut clipboard = fake::Fake::new();
+        let ran = copying(&mut clipboard, async |out: &mut dyn FnMut(&str)| {
+            run(id, "mypassword", None, Some(url), false, ExtractOpts::default(), out).await
+        })
+        .await;
+        assert_copied(&ran, &clipboard, RECEIVED);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_cannot_be_copied_is_printed_once_and_the_clipboard_cleared() {
+        let mut clipboard = fake::Fake::failing(WriteError::Unfinished);
+        let (ran, opened) = copying_an_upload(&mut clipboard, RECEIVED.as_bytes(), None, None).await;
+        assert_shown_instead(&ran, RECEIVED);
+        assert!(!ran.shown.contains("Part of the text"), "{}", ran.shown);
+        assert_eq!(clipboard.holds, "", "no unmarked text stays there");
+        assert_eq!((ran.events, opened), (vec!["check", "write", "print", "clear"], 1));
+
+        let mut clipboard = fake::Fake::failing(WriteError::Unfinished);
+        clipboard.clear_fails = true;
+        let (ran, _) = copying_an_upload(&mut clipboard, RECEIVED.as_bytes(), None, None).await;
+        assert_shown_instead(&ran, RECEIVED);
+        assert!(ran.shown.ends_with("Part of the text may be on the clipboard."), "{}", ran.shown);
+    }
+
+    #[tokio::test]
+    async fn a_busy_clipboard_and_a_text_with_a_nul_leave_the_users_own_text_there() {
+        let mut busy = fake::Fake::failing(WriteError::NothingWritten);
+        let (ran, opened) = copying_an_upload(&mut busy, RECEIVED.as_bytes(), None, None).await;
+        assert_shown_instead(&ran, RECEIVED);
+        assert_eq!((ran.events, opened), (vec!["check", "write", "print"], 1));
+        assert_eq!(busy.holds, fake::BEFORE);
+
+        let mut clipboard = fake::Fake::new();
+        let (ran, _) = copying_an_upload(&mut clipboard, b"COPY-CANARY\0after", None, None).await;
+        assert_shown_instead(&ran, "COPY-CANARY\0after");
+        assert_eq!(ran.events, ["check", "print"], "never written");
+        assert_eq!(clipboard.holds, fake::BEFORE);
+    }
+
+    #[tokio::test]
+    async fn a_file_a_folder_and_binary_data_leave_the_clipboard_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = || Some(dir.path().to_str().unwrap().to_owned());
+        let mut clipboard = fake::Fake::new();
+        let (ran, _) = copying_an_upload(&mut clipboard, b"file body", Some(("note.txt", "application/octet-stream")), output()).await;
+        assert_untouched(&ran, &clipboard);
+        assert!(ran.printed.is_empty());
+        assert_eq!(std::fs::read(dir.path().join("note.txt")).unwrap(), b"file body");
+
+        let work = tempfile::tempdir().unwrap();
+        let zip = packed_folder_bytes(work.path());
+        let (ran, _) = copying_an_upload(&mut clipboard, &zip, Some(("proj.zip", crate::archive::FOLDER_MIME)), output()).await;
+        assert_untouched(&ran, &clipboard);
+        assert!(ran.printed.is_empty());
+        assert_eq!(std::fs::read(dir.path().join("proj/readme.txt")).unwrap(), b"read me");
+
+        let (ran, _) = copying_an_upload(&mut clipboard, b"\xffCOPY-CANARY", None, None).await;
+        assert_untouched(&ran, &clipboard);
+        assert_eq!(ran.printed, ["(binary data)"]);
+    }
+
+    #[tokio::test]
+    async fn an_error_before_the_text_arrived_is_the_error_of_get() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET")).respond_with(core_not_found()).mount(&server).await;
+        let mut clipboard = fake::Fake::new();
+        let ran = copying(&mut clipboard, async |out: &mut dyn FnMut(&str)| {
+            run("k7m29xqp4tna", "mypassword", None, Some(url), false, ExtractOpts::default(), out).await
+        })
+        .await;
+        assert_eq!((ran.code, ran.events), (1, vec!["check"]));
+        assert!(ran.shown.ends_with("✗ Share not found or already destroyed"), "{}", ran.shown);
+        assert_eq!(clipboard.holds, fake::BEFORE);
+    }
+
+    /// An error of `get` after the copy stands: its sentence, exit 1, and the text is copied.
+    #[tokio::test]
+    async fn an_error_after_the_copy_is_the_error_of_get() {
+        let mut clipboard = fake::Fake::new();
+        let ran = copying(&mut clipboard, async |out: &mut dyn FnMut(&str)| {
+            out("made-up");
+            bail!("made-up error")
+        })
+        .await;
+        assert_eq!((ran.code, clipboard.holds.as_str()), (1, "made-up"));
+        assert!(ran.shown.ends_with("Copied to the clipboard: 7 characters, 1 line\n  ✗ made-up error"), "{}", ran.shown);
+    }
+
+    /// Restores the verbosity when dropped.
+    struct PipeMode<'a>(#[allow(dead_code)] std::sync::RwLockWriteGuard<'a, ()>);
+
+    impl PipeMode<'_> {
+        fn on() -> Self {
+            let guard = crate::commands::log::exclusive_mode();
+            crate::commands::log::init(crate::commands::log::Verbosity::Pipe);
+            Self(guard)
+        }
+    }
+
+    impl Drop for PipeMode<'_> {
+        fn drop(&mut self) {
+            crate::commands::log::init(crate::commands::log::Verbosity::Normal);
+        }
+    }
+
+    /// `printed` is stdout. What the log prints in this mode is held by the tests of `log`; the
+    /// warnings go through `display`, which captures only what it prints. No real transfer here:
+    /// the mode belongs to the process, so it is changed for a moment only.
+    #[tokio::test]
+    async fn with_pipe_stdout_holds_a_text_only_when_it_could_not_be_copied() {
+        let pipe = PipeMode::on();
+        let mut rows = Vec::new();
+        for (received, fails, code, stdout, holds) in [
+            (Some(RECEIVED), None, 0, vec![], RECEIVED),
+            (Some(RECEIVED), Some(WriteError::Unfinished), 1, vec![RECEIVED], ""),
+            (Some("(binary data)"), None, 0, vec!["(binary data)"], fake::BEFORE),
+            // A file, a folder or a sync hands over no text.
+            (None, None, 0, vec![], fake::BEFORE),
+        ] {
+            let mut clipboard = fake::Fake::new();
+            clipboard.fails = fails;
+            let ran = copying_in_this_mode(&mut clipboard, async |out: &mut dyn FnMut(&str)| {
+                received.into_iter().for_each(out);
+                Ok(())
+            })
+            .await;
+            rows.push((ran, clipboard.holds, code, stdout, holds));
+        }
+        // Before any assertion: a panic with the lock held would fail the tests that wait for it.
+        drop(pipe);
+        for (ran, held, code, stdout, holds) in rows {
+            assert_eq!((ran.code, held.as_str()), (code, holds));
+            assert_eq!(ran.printed, stdout);
+            assert!(!ran.shown.contains(SHOWN_INSTEAD) && !ran.shown.contains(NOTHING_COPIED), "no warning: {}", ran.shown);
+        }
+    }
+
+    /// A real share over the fake core's relay, received with `get --clipboard`. The sender ended confirmed.
+    async fn copying_over_p2p(clipboard: &mut fake::Fake, content: &str, kind: &str, output: Option<String>) -> Copying {
+        use crate::fake_core::{joined, start, Script};
+        let core = start("k7m9xq", Script::new(|_| vec![joined()]).with_relay()).await;
+        let mut quiet = |_: &str| {};
+        let sender = super::super::share::run(content, "mypassword", "p2p", kind, Some(core.url.clone()), None, true, false, &mut quiet);
+        let recipient = copying(clipboard, async |out: &mut dyn FnMut(&str)| {
+            while core.created.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            run("k7m9xq", "mypassword", output, Some(core.url.clone()), false, ExtractOpts::default(), out).await
+        });
+        let (ran, sent) = tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(recipient, sender) })
+            .await
+            .expect("the transfer finishes");
+        sent.expect("the sender ends confirmed");
+        ran
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_p2p_the_text_is_copied_or_printed_before_it_is_confirmed() {
+        let mut clipboard = fake::Fake::new();
+        let ran = copying_over_p2p(&mut clipboard, RECEIVED, "txt", None).await;
+        assert_copied(&ran, &clipboard, RECEIVED);
+        assert!(ran.shown.contains(COUNTS), "{}", ran.shown);
+        assert_eq!(ran.events, ["check", "write", "confirmed"]);
+
+        let mut clipboard = fake::Fake::failing(WriteError::Unfinished);
+        let ran = copying_over_p2p(&mut clipboard, RECEIVED, "pwd", None).await;
+        assert_shown_instead(&ran, RECEIVED);
+        assert_eq!(ran.events, ["check", "write", "print", "clear", "confirmed"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sync_leaves_the_clipboard_alone() {
+        let source = tempfile::Builder::new().prefix("made-up-").tempdir().unwrap();
+        std::fs::write(source.path().join("a.txt"), b"synced").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut clipboard = fake::Fake::new();
+        let ran = copying_over_p2p(&mut clipboard, source.path().to_str().unwrap(), "sync", Some(dir.path().to_str().unwrap().to_owned())).await;
+        assert_untouched(&ran, &clipboard);
+        assert!(ran.printed.is_empty());
+        assert_eq!(std::fs::read(dir.path().join(source.path().file_name().unwrap()).join("a.txt")).unwrap(), b"synced");
+    }
+
+    /// `get --local --clipboard` against the real data sender on 127.0.0.1. The fake core stands in for
+    /// the sender's relay: it answers the join and announces the data port.
+    async fn copying_locally(clipboard: &mut fake::Fake, content_type: &str, file_metadata: Option<serde_json::Value>, output: Option<String>) -> Copying {
+        use super::super::local_tcp::{announce, send, SendJob, SendOptions, SenderSignals};
+        use crate::fake_core::{joined, start, Script};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay = start("local", Script::new(move |_| vec![joined(), ("p2p:metadata", announce("127.0.0.1", port))])).await;
+        let address = relay.url.trim_start_matches("http://").to_owned();
+
+        let job = SendJob { bytes: RECEIVED.as_bytes(), content_type, file_metadata };
+        let (_complete, mut complete) = tokio::sync::mpsc::unbounded_channel();
+        let (_gone, mut peer_gone) = tokio::sync::mpsc::unbounded_channel();
+        let options = SendOptions::production();
+        let sender = async {
+            let mut signals = SenderSignals { complete: &mut complete, peer_gone: &mut peer_gone };
+            send(&listener, "mypassword", &job, &options, &mut signals).await.expect("the sender ends confirmed");
+            fake::note("sender confirmed");
+        };
+        let recipient = copying(clipboard, async |out: &mut dyn FnMut(&str)| {
+            run_local("mypassword", output, Some(address), ExtractOpts::default(), out).await
+        });
+        let (ran, ()) = tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(recipient, sender) })
+            .await
+            .expect("the transfer finishes");
+        ran
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_the_local_network_the_text_is_copied_before_it_is_confirmed() {
+        let mut clipboard = fake::Fake::new();
+        let ran = copying_locally(&mut clipboard, "text", None, None).await;
+        assert_copied(&ran, &clipboard, RECEIVED);
+        assert!(ran.shown.contains(COUNTS), "{}", ran.shown);
+        assert_eq!(ran.events, ["check", "write", "sender confirmed"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_the_local_network_a_text_that_cannot_be_copied_is_printed_before_it_is_confirmed() {
+        for (error, events) in [
+            (WriteError::NothingWritten, &["check", "write", "print", "sender confirmed"][..]),
+            (WriteError::Unfinished, &["check", "write", "print", "clear", "sender confirmed"]),
+        ] {
+            let mut clipboard = fake::Fake::failing(error);
+            let ran = copying_locally(&mut clipboard, "password", None, None).await;
+            assert_shown_instead(&ran, RECEIVED);
+            assert_eq!(ran.events, events);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_over_the_local_network_leaves_the_clipboard_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let details = serde_json::json!({"filename": "note.txt", "mimeType": "text/plain", "size": RECEIVED.len(), "extension": ".txt"});
+        let mut clipboard = fake::Fake::new();
+        let ran = copying_locally(&mut clipboard, "file", Some(details), Some(dir.path().to_str().unwrap().to_owned())).await;
+        assert_untouched(&ran, &clipboard);
+        assert!(ran.printed.is_empty());
+        assert_eq!(std::fs::read(dir.path().join("note.txt")).unwrap(), RECEIVED.as_bytes());
     }
 }

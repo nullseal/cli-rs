@@ -14,7 +14,7 @@ const MIN_PASSWORD_LEN: usize = 3;
 /// the backend is authoritative — see `fetch_server_limit`). 10 MB matches the
 /// server default (base64 in one Mongo doc; do not raise further).
 const SERVER_MAX_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_TEXT_LENGTH: usize = 100_000;
+pub(crate) const MAX_TEXT_LENGTH: usize = 100_000;
 /// Fallback TTL cap when the server does not advertise `maxTtlDays` via
 /// `GET /shares/config` (task 080: the backend value is authoritative).
 const MAX_TTL_SECS: u64 = 7 * 24 * 3600; // 7 days
@@ -2699,6 +2699,93 @@ mod tests {
         check_header_fits(dir.path().join("abc").to_str().unwrap(), "zip", 8).unwrap();
         let err = check_header_fits(dir.path().join("abcd").to_str().unwrap(), "zip", 8).unwrap_err().to_string();
         assert!(err.contains("file name is too long") && err.contains(&(exact + 1).to_string()), "{err}");
+    }
+
+    // ── a text from the clipboard (task 319) ─────────────────────────────
+
+    /// Texts a clipboard may hand over, each of which must be sealed byte for byte.
+    const COPIED: [&str; 5] = ["a\r\nb\r\n", "trailing break\n", "nul\0inside", "  spaces around  ", "emoji 🔑 é"];
+    /// All of them in one, with a canary no log may hold.
+    const COPIED_CANARY: &str = "  CLIPBOARD-CANARY\r\nnul\0 🔑 é\r\n\n ";
+
+    /// What `share --clipboard` hands to `share` for a clipboard holding `text`.
+    fn copied(text: &'static str) -> String {
+        struct Copied(&'static str);
+        impl crate::clipboard::Clipboard for Copied {
+            fn read(&mut self) -> Result<String, crate::clipboard::ClipboardError> {
+                Ok(self.0.to_owned())
+            }
+        }
+        let say = &mut crate::commands::log::step;
+        crate::clipboard::content_and_password(&mut Copied(text), Some("password".into()), false, say, &mut String::new).unwrap().0
+    }
+
+    /// The captured log of this thread, which holds every line at any verbosity.
+    fn assert_no_canary_in_the_log() {
+        let lines = crate::commands::log::take_captured();
+        assert!(!lines.is_empty(), "the capture saw nothing");
+        assert!(lines.iter().all(|l| !l.contains("CLIPBOARD-CANARY")), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_copied_text_is_sealed_byte_for_byte_by_an_upload() {
+        let _ = crate::commands::log::take_captured();
+        for (text, flag) in COPIED.into_iter().map(|t| (t, "txt")).chain([(COPIED_CANARY, "txt"), (COPIED_CANARY, "pwd")]) {
+            let body = upload_body(&copied(text), flag).await;
+            let opened = crate::envelope::open(&sealed_plaintext(&body, "password"), body["shareId"].as_str().unwrap()).unwrap();
+            assert_eq!(opened.body, text.as_bytes(), "{flag} {text:?}");
+        }
+        assert_no_canary_in_the_log();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copied_text_arrives_byte_for_byte_over_p2p() {
+        use crate::fake_core::{joined, start, Script};
+        let _ = crate::commands::log::take_captured();
+        let core = start("k7m9xq", Script::new(|_| vec![joined()]).with_relay()).await;
+        let mut got = Vec::new();
+        let mut quiet = |_: &str| {};
+        let mut keep = |s: &str| got.push(s.to_owned());
+        let sender = run(copied(COPIED_CANARY), "password", "p2p", "txt", Some(core.url.clone()), None, true, false, &mut quiet);
+        let recipient = async {
+            while core.created.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            crate::commands::get::run("k7m-9xq", Some("password".into()), &mut String::new, None, Some(core.url.clone()), false, Default::default(), &mut keep).await
+        };
+        let (sent, received) = tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(sender, recipient) })
+            .await
+            .expect("the flow finishes");
+        sent.unwrap();
+        received.unwrap();
+        assert_eq!(got, [COPIED_CANARY]);
+        assert_no_canary_in_the_log();
+    }
+
+    /// The `--local` data transport on 127.0.0.1, without its relay: the sealed send and receive.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copied_text_arrives_byte_for_byte_over_the_local_network() {
+        use crate::commands::local_tcp::{receive, send, ReceiveOptions, SendJob, SendOptions, SenderSignals};
+        let _ = crate::commands::log::take_captured();
+        let text = copied(COPIED_CANARY);
+        let job = SendJob { bytes: text.as_bytes(), content_type: "text", file_metadata: None };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (_complete_tx, mut complete) = tokio::sync::mpsc::unbounded_channel();
+        let (_gone_tx, mut peer_gone) = tokio::sync::mpsc::unbounded_channel();
+        let (_left_tx, mut sender_left) = tokio::sync::mpsc::unbounded_channel();
+        let mut signals = SenderSignals { complete: &mut complete, peer_gone: &mut peer_gone };
+        let (send_options, receive_options) = (SendOptions::production(), ReceiveOptions::production());
+        let sender = send(&listener, "password", &job, &send_options, &mut signals);
+        let recipient = receive(&address, "password", &receive_options, &mut sender_left);
+        let (sent, received) = tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(sender, recipient) })
+            .await
+            .expect("the transfer finishes");
+        sent.unwrap();
+        let received = received.unwrap();
+        assert_eq!(received.bytes, COPIED_CANARY.as_bytes());
+        assert_eq!(received.content_type, "text");
+        assert_no_canary_in_the_log();
     }
 
     // ── folder shares (task 051) ─────────────────────────────────────────
