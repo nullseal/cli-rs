@@ -7,8 +7,12 @@
 # Release order (task 298, note 290):
 #   0. publish_check_login     `npm whoami` succeeds, before anything is bumped or built
 #   1. publish_check_contents  every package has the file it must ship (no registry call)
-#   2. publish_release         five programs, launcher under `next`, wait until the
-#                              five programs can be downloaded, then move `latest`
+#   2. publish_release         five programs, wait until they can be downloaded,
+#                              then the launcher, which also makes it `latest`
+#
+# The launcher goes last so that `latest` never names a launcher whose programs
+# cannot be installed. Nothing moves `latest` on its own (task 317): npm cannot
+# do that with a browser-confirmed login.
 
 PUBLISH_PROGRAMS=(linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64)
 PUBLISH_POLL_INTERVAL=10   # seconds between download checks
@@ -93,39 +97,68 @@ publish_wait_for_programs() {
   done
 }
 
+# _publish_stopped VERSION WHEN FOLDER...
+# What a stopped release leaves, and the commands that finish it, from the
+# project root. Each command is its own subshell, so it works in a new terminal.
+# Pasted as one block, a failed line does not stop the next one, so the
+# launcher's line checks for itself that all five programs can be downloaded.
+_publish_stopped() {
+  local version="$1" when="$2" pkg check=""
+  shift 2
+  for pkg in "${PUBLISH_PROGRAMS[@]}"; do check="$check @nullseal/$pkg@$version"; done
+  echo "   nullseal@$version was NOT published; installs still get the previous version."
+  echo "   $when, from the project root:"
+  for pkg in "$@"; do
+    if [ "$pkg" = nullseal ]; then
+      echo "     (cd cli-rs/npm/nullseal && npm pack --dry-run --prefer-online$check && npm publish --access public)"
+    else
+      echo "     (cd cli-rs/npm/$pkg && npm publish --access public)"
+    fi
+  done
+  echo "   The last command publishes the launcher only if all five programs can be downloaded; if it stops with a 404 or \"No matching version found\", wait a minute and repeat it."
+  echo "   If npm says \"cannot publish over the previously published versions\", above or later, that package is already up: go on with the next command, if there is one."
+}
+
 # publish_release ROOT VERSION
 publish_release() {
-  local root="$1" version="$2" pkg
+  local root="$1" version="$2" pkg i
   PUBLISH_NOT_READY=()
 
-  for pkg in "${PUBLISH_PROGRAMS[@]}"; do
+  for i in "${!PUBLISH_PROGRAMS[@]}"; do
+    pkg="${PUBLISH_PROGRAMS[$i]}"
     echo "  Publishing @nullseal/$pkg..."
-    (cd "$root/npm/$pkg" && npm publish --access public) || return 1
+    if ! (cd "$root/npm/$pkg" && npm publish --access public); then
+      {
+        echo "❌ npm publish of @nullseal/$pkg failed."
+        if [ "$i" -eq 0 ]; then
+          echo "   It was the first one. If, a minute from now, \"npm view @nullseal/$pkg@$version version\" says E404, nothing is up: undo the version bump"
+          echo "   (git -C cli-rs checkout -- npm Cargo.toml Cargo.lock) and run the release again. If it is up, do not undo."
+        else
+          echo "   A version number whose programs are partly up cannot be published a second time: do not undo the version bump."
+        fi
+        _publish_stopped "$version" "To finish this version, run these one after the other" \
+          "${PUBLISH_PROGRAMS[@]:$i}" nullseal
+      } >&2
+      return 1
+    fi
   done
-
-  echo "  Publishing nullseal@$version under the next tag (latest stays where it is)..."
-  (cd "$root/npm/nullseal" && npm publish --access public --tag next) || return 1
 
   echo "  Waiting until the five programs can be downloaded (at most ${PUBLISH_GATE_TIMEOUT}s)..."
   if ! publish_wait_for_programs "$root" "$version"; then
     {
       echo "❌ Timed out: not downloadable yet: ${PUBLISH_NOT_READY[*]}"
-      echo "   latest was NOT moved; it stays on the previous version."
-      echo "   nullseal@$version is published under the next tag."
-      echo "   When the programs can be downloaded, finish with:"
-      echo "     npm dist-tag add \"nullseal@$version\" latest"
+      _publish_stopped "$version" "When the programs can be downloaded, finish with" nullseal
     } >&2
     return 1
   fi
 
-  echo "  Moving latest to nullseal@$version..."
-  if ! (cd "$root/npm/nullseal" && npm dist-tag add "nullseal@$version" latest); then
+  echo "  Publishing nullseal@$version (this makes it latest)..."
+  if ! (cd "$root/npm/nullseal" && npm publish --access public); then
     {
-      echo "❌ npm dist-tag add failed."
-      echo "   latest was NOT moved; it stays on the previous version."
-      echo "   nullseal@$version is published under the next tag."
-      echo "   To finish, run:"
-      echo "     npm dist-tag add \"nullseal@$version\" latest"
+      echo "❌ npm publish of the launcher failed."
+      echo "   If npm says \"cannot publish over the previously published versions\", above or after the command below, nullseal@$version is up and is latest: nothing is left to publish."
+      echo "   Otherwise installs still get the previous version. To finish, from the project root:"
+      echo "     (cd cli-rs/npm/nullseal && npm publish --access public)"
     } >&2
     return 1
   fi

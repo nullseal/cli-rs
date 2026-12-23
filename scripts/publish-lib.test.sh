@@ -3,9 +3,9 @@
 # Run: bash scripts/publish-lib.test.sh      (exit 0 only if every case passes)
 #
 # `npm` is a stub script put first on PATH: it logs every call and answers from
-# a scenario. The real `npm publish`, `npm dist-tag` and `npm version` are never
+# a scenario. The real `npm publish` and `npm version` are never
 # called; the only real npm call is `npm pack --dry-run --json` on a local folder
-# (the stub passes exactly that through). No real sleep: the cases replace
+# (the stub passes that through, and answers every @nullseal/* name itself). No real sleep: the cases replace
 # `sleep` with a function that moves bash's SECONDS clock forward.
 set -uo pipefail
 
@@ -16,6 +16,16 @@ CASE_LIMIT=30   # seconds per case; a dropped timeout shows as a failure, not a 
 PROGRAMS=(linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64)
 VERSION="9.9.9"
 CANARY="test-token-300-canary"
+# what a stopped release must print
+NOT_PUBLISHED="   nullseal@$VERSION was NOT published; installs still get the previous version."
+PLAIN="     (cd cli-rs/npm/nullseal && npm publish --access public)"
+# the launcher command of a timeout or a failed program checks all five itself
+CHECK="@nullseal/linux-x64@$VERSION @nullseal/linux-arm64@$VERSION @nullseal/darwin-arm64@$VERSION @nullseal/darwin-x64@$VERSION @nullseal/win32-x64@$VERSION"
+FINISH="     (cd cli-rs/npm/nullseal && npm pack --dry-run --prefer-online $CHECK && npm publish --access public)"
+AFTER_CHECK="   The last command publishes the launcher only if all five programs can be downloaded; if it stops with a 404 or \"No matching version found\", wait a minute and repeat it."
+AFTER_TAKEN="   If npm says \"cannot publish over the previously published versions\", above or later, that package is already up: go on with the next command, if there is one."
+UNDO="   (git -C cli-rs checkout -- npm Cargo.toml Cargo.lock) and run the release again. If it is up, do not undo."
+PARTLY="   A version number whose programs are partly up cannot be published a second time: do not undo the version bump."
 
 REAL_NPM="$(command -v npm || true)"
 
@@ -27,30 +37,34 @@ REAL_NPM="$(command -v npm || true)"
 #   STUB_STATE  folder for per-program call counters
 #   STUB_FAIL_<program>=N   the first N downloads of <program> fail (404); "inf" = always
 #   STUB_VIEW_OK=1          `npm view` succeeds
-#   STUB_DISTTAG_FAIL=1     `npm dist-tag add` fails
 #   STUB_PUBLISH_FAIL=<folder>  `npm publish` in that folder fails
 #   STUB_WHOAMI_FAIL=1      `npm whoami` fails (not logged in)
 make_stub() {
   cat > "$1/npm" <<STUB
 #!/usr/bin/env bash
-if [ "\${1:-}" = pack ] && [[ " \$* " == *" --dry-run "* ]]; then
+if [ "\${1:-}" = pack ] && [[ " \$* " == *" --dry-run "* ]] && [[ "\$*" != *@nullseal/* ]]; then
   exec "$REAL_NPM" "\$@"
 fi
 printf '%s|%s\n' "\$(basename "\$PWD")" "\$*" >> "\$STUB_LOG"
 case "\${1:-}" in
   pack)
-    spec="\${2:-}"; prog="\${spec#@nullseal/}"; prog="\${prog%@*}"
-    var="STUB_FAIL_\${prog//-/_}"; limit="\${!var:-0}"
-    n=\$(( \$(cat "\$STUB_STATE/\$prog" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "\$STUB_STATE/\$prog"
-    if [ "\$limit" = inf ] || [ "\$n" -le "\$limit" ]; then
-      echo "npm error code E404" >&2; exit 1
-    fi
-    echo "PACK-OK|\$prog" >> "\$STUB_LOG"; exit 0 ;;
+    rc=0
+    for spec in "\$@"; do
+      case "\$spec" in @nullseal/*) ;; *) continue ;; esac
+      prog="\${spec#@nullseal/}"; prog="\${prog%@*}"
+      var="STUB_FAIL_\${prog//-/_}"; limit="\${!var:-0}"
+      n=\$(( \$(cat "\$STUB_STATE/\$prog" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "\$STUB_STATE/\$prog"
+      if [ "\$limit" = inf ] || [ "\$n" -le "\$limit" ]; then
+        echo "npm error code E404" >&2; rc=1
+      else
+        echo "PACK-OK|\$prog" >> "\$STUB_LOG"
+      fi
+    done
+    exit "\$rc" ;;
   view) [ "\${STUB_VIEW_OK:-}" = 1 ] && exit 0; exit 1 ;;
   publish) [ "\$(basename "\$PWD")" = "\${STUB_PUBLISH_FAIL:-}" ] && { echo 'npm error code E403' >&2; exit 1; }; exit 0 ;;
   whoami) [ "\${STUB_WHOAMI_FAIL:-}" = 1 ] && { echo 'npm error code E401' >&2; exit 1; }; echo stub-user; exit 0 ;;
   version) exit 0 ;;
-  dist-tag) [ "\${STUB_DISTTAG_FAIL:-}" = 1 ] && { echo 'npm error code E403' >&2; exit 1; }; exit 0 ;;
   *) echo "stub npm: unexpected call: \$*" >&2; exit 99 ;;
 esac
 STUB
@@ -61,7 +75,7 @@ STUB
 # the six package folders (manifests copied, empty stand-in binaries).
 new_env() {
   T="$(mktemp -d)"
-  trap 'rm -rf "$T"' EXIT
+  trap end_env EXIT
   mkdir -p "$T/bin" "$T/state" "$T/fixture/npm"
   make_stub "$T/bin"
   export STUB_LOG="$T/log" STUB_STATE="$T/state"
@@ -81,6 +95,14 @@ new_env() {
   sleep() { SECONDS=$(( SECONDS + $1 )); }   # fake clock, no real wait
 }
 
+# on leaving a scratch folder: no case may have made an `npm dist-tag` call
+end_env() {
+  local rc=$?
+  if grep -q '|dist-tag' "$STUB_LOG"; then echo "    npm dist-tag was called" >&2; rc=1; fi
+  rm -rf "$T"
+  exit "$rc"
+}
+
 # run the publish.sh sequence: content check, then the release
 flow() { publish_check_contents "$FIX" && publish_release "$FIX" "$VERSION"; }
 
@@ -93,14 +115,14 @@ case_order() {
   new_env
   export STUB_FAIL_darwin_arm64=3
   flow >"$T/out" 2>"$T/err" || fail "flow exited non-zero: $(cat "$T/err")" || return 1
-  grep -q '^nullseal|publish .*--tag next' "$STUB_LOG" || fail "launcher publish lacks --tag next" || return 1
-  [ "$(grep -c '^nullseal|publish' "$STUB_LOG")" = 1 ] || fail "launcher published more than once" || return 1
-  local tag p ok writes last first_pack_ok
-  tag="$(log_line "|dist-tag add nullseal@$VERSION latest")"
-  [ -n "$tag" ] || fail "no dist-tag add nullseal@$VERSION latest" || return 1
+  [ "$(grep -c '^nullseal|publish' "$STUB_LOG")" = 1 ] || fail "launcher not published exactly once" || return 1
+  grep -Fxq 'nullseal|publish --access public' "$STUB_LOG" || fail "launcher publish is not a plain npm publish --access public" || return 1
+  if grep -q -- '|publish .*--tag' "$STUB_LOG"; then fail "a publish carries --tag"; return 1; fi
+  local launcher p ok writes
+  launcher="$(log_line 'nullseal|publish')"
   for p in "${PROGRAMS[@]}"; do
     ok="$(log_line "PACK-OK|$p")"
-    [ -n "$ok" ] && [ "$ok" -lt "$tag" ] || fail "dist-tag moved before $p could be downloaded" || return 1
+    [ -n "$ok" ] && [ "$ok" -lt "$launcher" ] || fail "launcher published before $p could be downloaded" || return 1
     [ "$(grep -c "^$p|publish" "$STUB_LOG")" = 1 ] || fail "$p not published exactly once" || return 1
   done
   [ "$(grep -c '|pack @nullseal/darwin-arm64' "$STUB_LOG")" = 4 ] \
@@ -108,7 +130,7 @@ case_order() {
   if grep '|pack @nullseal/' "$STUB_LOG" | grep -v -- '--fetch-timeout 30000 --fetch-retries 0' | grep -q .; then fail "a gate pack call lacks --fetch-timeout 30000 --fetch-retries 0"; return 1; fi
   [ "$(grep -c '|pack @nullseal/linux-x64' "$STUB_LOG")" = 1 ] || fail "a program that passed was asked again" || return 1
   writes="$(grep -n '|publish \||dist-tag ' "$STUB_LOG" | tail -1 | cut -d: -f1)"
-  [ "$writes" = "$tag" ] || fail "dist-tag add is not the last registry write" || return 1
+  [ "$writes" = "$launcher" ] || fail "the launcher publish is not the last registry write" || return 1
 }
 
 case_timeout() {   # every one of the five, in turn, never downloadable
@@ -118,14 +140,15 @@ case_timeout() {   # every one of the five, in turn, never downloadable
       new_env
       var="STUB_FAIL_${missing//-/_}"; export "$var=inf"
       if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0 although $missing never downloads"; exit 1; fi
-      grep -q '|dist-tag' "$STUB_LOG" && { fail "dist-tag ran although $missing never downloads"; exit 1; }
-      if grep '^nullseal|publish' "$STUB_LOG" | grep -qv -- '--tag next'; then fail "launcher published without --tag next"; exit 1; fi
+      grep -q '^nullseal|publish' "$STUB_LOG" && { fail "launcher published although $missing never downloads"; exit 1; }
       # Rounds: one starts at elapsed 0, 10, 20 ... (fake sleep adds 10 s); none starts once
       # elapsed + 150 >= 600, i.e. elapsed >= 450, so the last round starts at 450: 46 rounds.
       [ "$(grep -c "|pack @nullseal/$missing@" "$STUB_LOG")" = 46 ] || { fail "$missing polled $(grep -c "|pack @nullseal/$missing@" "$STUB_LOG") times, expected 46"; exit 1; }
-      grep -q "$missing" "$T/err" || { fail "message does not name $missing"; exit 1; }
-      grep -q 'latest' "$T/err" && grep -q 'dist-tag add' "$T/err" || { fail "message lacks the latest/dist-tag instructions"; exit 1; }
-      grep -Fqx "     npm dist-tag add \"nullseal@$VERSION\" latest" "$T/err" || { fail "finishing command is not exactly: npm dist-tag add \"nullseal@$VERSION\" latest"; exit 1; }
+      grep -Fqx "❌ Timed out: not downloadable yet: $missing" "$T/err" || { fail "message does not name $missing"; exit 1; }
+      grep -Fqx "$NOT_PUBLISHED" "$T/err" || { fail "message does not say the launcher was not published"; exit 1; }
+      grep -Fqx "$FINISH" "$T/err" || { fail "finishing command is not exactly:$FINISH"; exit 1; }
+      grep -Fqx "$AFTER_CHECK" "$T/err" && grep -Fqx "$AFTER_TAKEN" "$T/err" || { fail "message lacks the sentences after the commands"; exit 1; }
+      if grep -q 'dist-tag' "$T/err" "$T/out"; then fail "message names dist-tag"; exit 1; fi
     ) || return 1
   done
 }
@@ -134,7 +157,7 @@ case_view_is_not_enough() {
   new_env
   export STUB_VIEW_OK=1 STUB_FAIL_darwin_x64=inf
   if flow >/dev/null 2>&1; then fail "flow exited 0 although pack fails"; return 1; fi
-  if grep -q '|dist-tag' "$STUB_LOG"; then fail "latest moved although the tarball cannot be downloaded"; return 1; fi
+  if grep -q '^nullseal|publish' "$STUB_LOG"; then fail "launcher published although the tarball cannot be downloaded"; return 1; fi
 }
 
 case_content_check() {
@@ -170,7 +193,8 @@ case_publish_sh_uses_library() {
   bash -n "$f" || fail "bash -n publish.sh failed" || return 1
   bash -n "$LIB" || fail "bash -n publish-lib.sh failed" || return 1
   grep -Eq '^[[:space:]]*(source|\.)[[:space:]].*scripts/publish-lib\.sh' "$f" || fail "publish.sh does not source scripts/publish-lib.sh" || return 1
-  if grep -Ev '^[[:space:]]*#' "$f" | grep -Eq 'npm publish|npm dist-tag'; then fail "publish.sh has its own npm publish / dist-tag"; return 1; fi
+  if grep -Ev '^[[:space:]]*#' "$f" | grep -q 'npm publish'; then fail "publish.sh has its own npm publish"; return 1; fi
+  if grep -n -e 'dist-tag' -e '--tag next' "$f" "$LIB"; then fail "dist-tag or --tag next in publish.sh or the library"; return 1; fi
   a="$(grep -n 'All platforms built' "$f" | head -1 | cut -d: -f1)"
   b="$(grep -n '^[^#]*publish_check_contents' "$f" | head -1 | cut -d: -f1)"
   d="$(grep -n '^[^#]*publish_release' "$f" | head -1 | cut -d: -f1)"
@@ -185,7 +209,7 @@ case_publish_sh_uses_library() {
 case_no_user_config() {   # task 300: the script uses the owner's own npm login, nothing else
   new_env
   flow >/dev/null 2>&1 || fail "flow failed" || return 1
-  [ "$(grep -c '|publish \||dist-tag ' "$STUB_LOG")" = 7 ] || fail "expected 7 registry writes" || return 1
+  [ "$(grep -c '|publish \||dist-tag ' "$STUB_LOG")" = 6 ] || fail "expected 6 registry writes" || return 1
   if grep -q -- '--userconfig' "$STUB_LOG"; then fail "an npm call carries --userconfig"; return 1; fi
   if [ -n "$(find "$T" -name '.npmrc' 2>/dev/null)" ]; then fail "a .npmrc file was created"; return 1; fi
   if grep -rlF '_authToken' "$FIX" >/dev/null 2>&1; then fail "a file under the repository copy holds _authToken"; return 1; fi
@@ -252,14 +276,14 @@ case_npm_runs_in_package_folder() {   # every npm call reads the config of a pac
   [ -z "$bad" ] || fail "npm ran in a folder that is not a package folder: $bad" || return 1
   grep -q '^nullseal|whoami' "$STUB_LOG" || fail "whoami did not run in npm/nullseal" || return 1
   grep -q '^nullseal|pack @nullseal/' "$STUB_LOG" || fail "the gate pack did not run in npm/nullseal" || return 1
-  grep -q '^nullseal|dist-tag add' "$STUB_LOG" || fail "dist-tag add did not run in npm/nullseal" || return 1
+  grep -q '^nullseal|publish' "$STUB_LOG" || fail "the launcher publish did not run in npm/nullseal" || return 1
 }
 
 case_timeout_message() {
   new_env
   export STUB_FAIL_linux_x64=inf
   flow >"$T/out" 2>"$T/err" && fail "flow exited 0" && return 1
-  grep -Fqx "     npm dist-tag add \"nullseal@$VERSION\" latest" "$T/err" || fail "timeout message lacks the plain finishing command" || return 1
+  grep -Fqx "$FINISH" "$T/err" || fail "timeout message lacks the plain finishing command" || return 1
   if grep -q -- '--userconfig' "$T/err" "$T/out"; then fail "timeout message names --userconfig"; return 1; fi
 }
 
@@ -285,24 +309,94 @@ case_publish_failure_stops() {
       new_env
       export STUB_PUBLISH_FAIL="$bad"
       if flow >/dev/null 2>&1; then fail "flow exited 0 although publishing $bad failed"; exit 1; fi
-      grep -q '|dist-tag' "$STUB_LOG" && { fail "latest moved although publishing $bad failed"; exit 1; }
       if [ "$bad" = linux-arm64 ] && grep -q '^nullseal|publish' "$STUB_LOG"; then fail "launcher published after a program publish failed"; exit 1; fi
     ) || return 1
   done
 }
 
-case_disttag_failure() {
+case_launcher_failure() {
   new_env
-  export STUB_DISTTAG_FAIL=1
-  if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0 although dist-tag add failed"; return 1; fi
-  grep -q 'latest was NOT moved' "$T/err" || fail "message does not say latest was not moved" || return 1
-  grep -q 'under the next tag' "$T/err" || fail "message does not say the launcher is under next" || return 1
-  grep -Fqx "     npm dist-tag add \"nullseal@$VERSION\" latest" "$T/err" || fail "message lacks the plain finishing command" || return 1
+  export STUB_PUBLISH_FAIL=nullseal
+  if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0 although the launcher publish failed"; return 1; fi
+  [ "$(grep -c '^nullseal|publish' "$STUB_LOG")" = 1 ] || fail "the launcher publish was retried" || return 1
+  grep -Fqx "❌ npm publish of the launcher failed." "$T/err" || fail "message does not say the launcher publish failed" || return 1
+  grep -Fqx "   If npm says \"cannot publish over the previously published versions\", above or after the command below, nullseal@$VERSION is up and is latest: nothing is left to publish." "$T/err" || fail "message does not say what an already published answer means" || return 1
+  grep -Fqx "   Otherwise installs still get the previous version. To finish, from the project root:" "$T/err" || fail "message does not say how to finish" || return 1
+  grep -Fqx "$PLAIN" "$T/err" || fail "message lacks the finishing command" || return 1
+  if grep -q 'was NOT published' "$T/err"; then fail "message claims the launcher is not up"; return 1; fi
+  if grep -q 'npm publish --access' "$T/out"; then fail "the finishing command went to stdout"; return 1; fi
+}
+
+case_program_failure() {   # the third of the five fails
+  new_env
+  export STUB_PUBLISH_FAIL="${PROGRAMS[2]}"
+  if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0 although publishing ${PROGRAMS[2]} failed"; return 1; fi
+  local p want got
+  for p in "${PROGRAMS[@]:3}" nullseal; do
+    if grep -q "^$p|publish" "$STUB_LOG"; then fail "$p published after the failure"; return 1; fi
+  done
+  grep -Fqx "❌ npm publish of @nullseal/${PROGRAMS[2]} failed." "$T/err" || fail "message does not name the failed program" || return 1
+  grep -Fqx "$NOT_PUBLISHED" "$T/err" || fail "message does not say the launcher was not published" || return 1
+  grep -Fqx "$PARTLY" "$T/err" || fail "message does not warn about the version number" || return 1
+  if grep -q 'It was the first one' "$T/err"; then fail "message says it was the first one"; return 1; fi
+  grep -Fqx "   To finish this version, run these one after the other, from the project root:" "$T/err" || fail "heading differs" || return 1
+  grep -Fqx "$AFTER_CHECK" "$T/err" && grep -Fqx "$AFTER_TAKEN" "$T/err" || fail "message lacks the sentences after the commands" || return 1
+  want="$(for p in "${PROGRAMS[@]:2}"; do echo "     (cd cli-rs/npm/$p && npm publish --access public)"; done; echo "$FINISH")"
+  got="$(grep '^     (cd ' "$T/err")"
+  [ "$got" = "$want" ] || fail "commands are not exactly the missing folders, launcher last: $got" || return 1
+  if grep -q 'npm publish --access' "$T/out"; then fail "the commands went to stdout"; return 1; fi
+}
+
+case_first_program_failure() {
+  (
+    new_env
+    export STUB_PUBLISH_FAIL="${PROGRAMS[0]}"
+    if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0"; exit 1; fi
+    grep -Fqx "   It was the first one. If, a minute from now, \"npm view @nullseal/${PROGRAMS[0]}@$VERSION version\" says E404, nothing is up: undo the version bump" "$T/err" || { fail "message lacks the check to run"; exit 1; }
+    grep -Fqx "$UNDO" "$T/err" || { fail "message lacks the undo command"; exit 1; }
+    if grep -q 'partly up' "$T/err"; then fail "message says partly up although nothing is"; exit 1; fi
+    want="$(for p in "${PROGRAMS[@]}"; do echo "     (cd cli-rs/npm/$p && npm publish --access public)"; done; echo "$FINISH")"
+    [ "$(grep '^     (cd ' "$T/err")" = "$want" ] || { fail "commands are not all six"; exit 1; }
+  ) || return 1
+  (
+    new_env
+    export STUB_PUBLISH_FAIL="${PROGRAMS[1]}"
+    if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0"; exit 1; fi
+    grep -Fqx "$PARTLY" "$T/err" || { fail "second program: no partly-up warning"; exit 1; }
+    if grep -q -e 'It was the first one' -e 'git -C cli-rs checkout' "$T/err"; then fail "second program gets the first program's message"; exit 1; fi
+  ) || return 1
+}
+
+# the commands a failed release printed, pasted as one block from the project root
+case_printed_block() {
+  local still_bad
+  for still_bad in yes no; do
+    (
+      new_env
+      export STUB_PUBLISH_FAIL="${PROGRAMS[2]}"
+      if flow >"$T/out" 2>"$T/err"; then fail "flow exited 0"; exit 1; fi
+      grep '^     (cd ' "$T/err" > "$T/block"
+      mkdir "$T/project" && ln -s "$FIX" "$T/project/cli-rs"
+      : > "$STUB_LOG"
+      if [ "$still_bad" = yes ]; then
+        export STUB_PUBLISH_FAIL="${PROGRAMS[3]}" STUB_FAIL_darwin_x64=inf
+      else
+        export STUB_PUBLISH_FAIL=
+      fi
+      (cd "$T/project" && bash "$T/block") >/dev/null 2>&1
+      grep -q "^nullseal|pack .*@nullseal/win32-x64@$VERSION" "$STUB_LOG" || { fail "the block did not check the downloads"; exit 1; }
+      if [ "$still_bad" = yes ]; then
+        if grep -q '^nullseal|publish' "$STUB_LOG"; then fail "the pasted block published the launcher although ${PROGRAMS[3]} failed"; exit 1; fi
+      else
+        grep -Fxq 'nullseal|publish --access public' "$STUB_LOG" || { fail "the pasted block did not publish the launcher"; exit 1; }
+      fi
+    ) || return 1
+  done
 }
 
 # ── runner ──────────────────────────────────────────────────────────────────
 
-CASES=(order timeout view_is_not_enough content_check real_launcher_contents publish_sh_uses_library publish_failure_stops disttag_failure no_user_config token_ignored login_check source_order timeout_message gitignore leftover_npmrc npm_runs_in_package_folder)
+CASES=(order timeout view_is_not_enough content_check real_launcher_contents publish_sh_uses_library publish_failure_stops launcher_failure program_failure first_program_failure printed_block no_user_config token_ignored login_check source_order timeout_message gitignore leftover_npmrc npm_runs_in_package_folder)
 
 if [ "${1:-}" = "--case" ]; then
   "case_$2"

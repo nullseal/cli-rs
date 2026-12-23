@@ -132,8 +132,8 @@ echo ""
 echo "📦 Publishing v$VERSION to npm..."
 echo ""
 
-# Five programs, the launcher under the `next` tag, a wait until the five can be
-# downloaded, then `latest`. A failure still restores the dev settings below.
+# Five programs, a wait until they can be downloaded, then the launcher (which
+# becomes `latest`). A failure still restores the dev settings below.
 PUBLISH_RC=0
 publish_release "$SCRIPT_DIR" "$VERSION" || PUBLISH_RC=$?
 

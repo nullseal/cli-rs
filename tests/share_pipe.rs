@@ -16,6 +16,8 @@ use tokio::process::{Child, Command};
 
 const PASSWORD: &str = "a long enough password";
 const SITE: &str = "https://site.test";
+/// The address `build.rs` compiled into the binary, if any; this file is built with the same values.
+const BUILT_IN_SITE: Option<&str> = option_env!("CLI_APPS_USER_URL");
 
 /// A fake core. `share_url` is what the upload answer calls its URL.
 async fn core(share_url: &'static str) -> SocketAddr {
@@ -61,7 +63,8 @@ async fn core(share_url: &'static str) -> SocketAddr {
     addr
 }
 
-/// `site`: the configured site address; `None` removes it (the CLI then uses core's origin).
+/// `site`: the runtime site address; `None` removes it (the CLI then uses the built-in one, else
+/// core's origin).
 fn command(core: SocketAddr, site: Option<&str>, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nullseal"));
     command
@@ -91,6 +94,15 @@ fn out(o: &Output) -> String {
 
 fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// stdout is the link under the built-in address, then the owner code, and nothing else.
+fn assert_built_in_link(stdout: &str, built_in: &str) {
+    let base = built_in.trim_end_matches('/');
+    let first = stdout.lines().next().unwrap_or_default();
+    let id = first.strip_prefix(&format!("{base}/s/")).expect("the link is built from the built-in address");
+    assert!(!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()), "{stdout:?}");
+    assert_eq!(stdout, format!("{base}/s/{id}\n{id}@ownersecret\n"));
 }
 
 /// A sender that keeps waiting: its first stdout line, read while it still runs, then everything
@@ -140,30 +152,40 @@ async fn an_upload_prints_the_link_then_the_owner_code_and_stderr_is_empty() {
 }
 
 #[tokio::test]
-async fn an_upload_with_no_site_address_known_uses_cores_origin_for_the_link() {
+async fn an_upload_with_no_runtime_site_address_links_to_the_built_in_one_or_cores_origin() {
     let core = core("https://core.test/s").await;
     let o = run(core, None, &share_args("hello", &[])).await;
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let stdout = out(&o);
+    assert_eq!(err(&o), "");
+    // Two kinds of build: with an address compiled in, "no site address known" cannot happen.
+    if let Some(built_in) = BUILT_IN_SITE {
+        assert_built_in_link(&stdout, built_in);
+        return;
+    }
     let first = stdout.lines().next().unwrap();
     assert!(first.starts_with("https://core.test/s/"), "{stdout:?}");
     assert_eq!(stdout.lines().count(), 2);
-    assert_eq!(err(&o), "");
 }
 
 #[tokio::test]
-async fn an_upload_that_has_no_link_prints_the_bare_id_and_then_the_owner_code() {
-    // Core answers no URL and no site address is known: no link can be built.
+async fn an_upload_that_core_answers_no_url_for_prints_the_built_in_link_or_the_bare_id() {
+    // Core answers no URL. With no site address known, no link can be built.
     let core = core("").await;
     let o = run(core, None, &share_args("hello", &[])).await;
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let stdout = out(&o);
+    assert_eq!(err(&o), "");
+    // Two kinds of build: with an address compiled in there is always a link.
+    if let Some(built_in) = BUILT_IN_SITE {
+        assert_built_in_link(&stdout, built_in);
+        return;
+    }
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{stdout:?}");
     assert!(!lines[0].is_empty() && !lines[0].contains('/') && !lines[0].contains(':'), "the bare ID: {stdout:?}");
     assert_eq!(lines[1], format!("{}@ownersecret", lines[0]));
     assert!(stdout.ends_with('\n'));
-    assert_eq!(err(&o), "");
 }
 
 #[tokio::test]
