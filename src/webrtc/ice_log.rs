@@ -118,8 +118,28 @@ pub fn format_selected_pair(
     local_addr: SocketAddr,
     remote_addr: SocketAddr,
 ) -> String {
+    format!("ICE selected pair: {}", format_pair(local, remote, local_addr, remote_addr))
+}
+
+/// The line for data that now leaves on another pair than before (task 312).
+pub fn format_changed_pair(
+    local: &[CandidateInfo],
+    remote: &[CandidateInfo],
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+) -> String {
+    format!("ICE selected pair changed: {}", format_pair(local, remote, local_addr, remote_addr))
+}
+
+/// Both ends of a pair with their candidate types, as every pair line writes them.
+pub fn format_pair(
+    local: &[CandidateInfo],
+    remote: &[CandidateInfo],
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+) -> String {
     format!(
-        "ICE selected pair: local {} udp {} \u{2194} remote {} udp {}",
+        "local {} udp {} \u{2194} remote {} udp {}",
         lookup_kind(local, local_addr),
         local_addr,
         lookup_kind(remote, remote_addr),
@@ -184,7 +204,7 @@ pub fn describe_turn_failure(failure: &Failure) -> String {
         Cause::ErrorResponse { code, reason } => {
             let detail = if *code == 0 { "no ERROR-CODE attribute".to_string() } else { format!("{code} {reason}") };
             format!(
-                "TURN {method} error response from the relay: {detail} — the relay \
+                "TURN {method}{peer} error response from the relay: {detail} — the relay \
                  refused this request, so a relayed candidate pair may not work."
             )
         }
@@ -395,6 +415,25 @@ mod tests {
         );
         assert!(line(RequestKind::Refresh, 437, "").starts_with("TURN Refresh error response from the relay: 437 "));
         assert!(line(RequestKind::Refresh, 0, "").contains("relay: no ERROR-CODE attribute —"));
+    }
+
+    #[test]
+    fn a_refusal_names_the_refused_peer() {
+        use nullseal_turn::control::RequestKind;
+        let line = |peer: &str| {
+            describe_turn_failure(&Failure {
+                kind: RequestKind::CreatePermission,
+                peer: Some(peer.parse().unwrap()),
+                cause: Cause::ErrorResponse { code: 403, reason: "Forbidden IP".into() },
+            })
+        };
+        assert_eq!(
+            line("198.51.100.1:5000"),
+            "TURN CreatePermission for peer 198.51.100.1:5000 error response from the relay: 403 Forbidden IP \u{2014} \
+             the relay refused this request, so a relayed candidate pair may not work."
+        );
+        assert_ne!(line("198.51.100.1:5000"), line("198.51.100.2:5000"), "two refused peers, two lines");
+        assert_eq!(line("198.51.100.1:5000"), line("198.51.100.1:5000"), "the same peer, the same line");
     }
 
     #[test]

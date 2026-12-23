@@ -334,6 +334,12 @@ impl TcpWire {
 }
 
 impl Wire for TcpWire {
+    /// One message carries a whole protocol frame: [`MAX_MESSAGE_BYTES`] counts the header, the
+    /// index and the tag on top of the frame's largest payload.
+    fn max_delete_payload(&self) -> usize {
+        MAX_FRAME_BYTES
+    }
+
     async fn send(&mut self, frame: &Frame) -> Result<()> {
         let sealed = self.sealer.seal(&encode_frame(frame)?)?;
         write_sealed_for(&mut self.write, &sealed, &SYNC_PROTO).await
@@ -780,6 +786,22 @@ mod tests {
         let connecting = tokio::spawn(async move { connect_data(&addr, &pw).await });
         let accepted = accept_data(listener, sender_pw).await.unwrap();
         (accepted, connecting.await.unwrap().unwrap())
+    }
+
+    /// Task 313, fix pass 1: on TCP one frame carries `MAX_FRAME_BYTES` of payload (the message limit
+    /// counts the header, the index and the tag on top), so a prune list of that size stays one
+    /// `Delete` frame and the sync finishes; one byte more is two.
+    #[tokio::test]
+    async fn a_prune_list_that_fits_one_frame_on_tcp_is_one_frame_and_one_byte_more_is_two() {
+        use super::super::sync_flow::prune_fixture::prune_over;
+        for (extra, frames) in [(0, 1), (1, 2)] {
+            let (a, b) = within_setup("the wire", wire_pair("prune-pass", "prune-pass")).await;
+            let deletes = within_setup("the prune", prune_over(a, b, MAX_FRAME_BYTES + extra)).await;
+            assert_eq!(deletes.len(), frames, "{deletes:?}");
+            if extra == 0 {
+                assert_eq!(deletes[0], MAX_FRAME_BYTES);
+            }
+        }
     }
 
     /// Row 59: both ends of a LAN data connection have TCP keepalive on, with the configured idle

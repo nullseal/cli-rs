@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::protocol::{
-    ControlFrame, FileEntry, PathHash, TransferError, TransferMode, MANIFEST_BATCH, PROTO_VERSION,
+    batch_list, ControlFrame, FileEntry, PathHash, TransferError, TransferMode, MANIFEST_BATCH,
+    MAX_LIST_PAYLOAD, PROTO_VERSION,
 };
 
 /// SHA-256 of `data` as lower-case hex (same encoding as `crypto::sha256_bytes`,
@@ -476,17 +477,13 @@ impl SenderEngine {
     /// when the diff turns out empty — because `--replace-delete` cannot compute
     /// the prune set without it (spec §4).
     pub fn manifest_batches(&self) -> Vec<ControlFrame> {
-        let total = self.manifest.len();
-        if total == 0 {
-            return vec![ControlFrame::Manifest { files: Vec::new(), more: false }];
-        }
-        let mut out = Vec::new();
-        let mut sent = 0;
-        for batch in self.manifest.chunks(MANIFEST_BATCH) {
-            sent += batch.len();
-            out.push(ControlFrame::Manifest { files: batch.to_vec(), more: sent < total });
-        }
-        out
+        let empty = ControlFrame::Manifest { files: Vec::new(), more: false };
+        let runs = batch_list(&self.manifest, MANIFEST_BATCH, MAX_LIST_PAYLOAD, &empty);
+        let count = runs.len();
+        runs.into_iter()
+            .enumerate()
+            .map(|(i, run)| ControlFrame::Manifest { files: run.to_vec(), more: i + 1 < count })
+            .collect()
     }
 
     /// Diff the receiver's `{path, hash}` list against the source manifest.
@@ -522,6 +519,18 @@ impl SenderEngine {
     /// act on them — see [`ReceiverEngine::delete_decision`]).
     pub fn delete_paths(&self) -> &[String] {
         &self.delete_paths
+    }
+
+    /// [`Self::delete_paths`] as the `Delete` frames that carry it: as many as `max_payload` (what
+    /// one message of the transport carries) needs, with no entry limit; none for an empty list.
+    pub fn delete_batches(&self, max_payload: usize) -> Vec<ControlFrame> {
+        if self.delete_paths.is_empty() {
+            return Vec::new();
+        }
+        batch_list(&self.delete_paths, usize::MAX, max_payload, &ControlFrame::Delete { paths: Vec::new() })
+            .into_iter()
+            .map(|run| ControlFrame::Delete { paths: run.to_vec() })
+            .collect()
     }
 
     /// Files the receiver already had byte-identical.
@@ -567,6 +576,11 @@ pub enum DeleteDecision {
 /// gates the prune set.
 pub struct ReceiverEngine {
     local: Vec<PathHash>,
+    /// The paths of `local`: all a prune may ever touch.
+    listed: BTreeSet<String>,
+    /// What the `Delete` frames so far asked about, waiting for `Done`: listed paths only,
+    /// each once, and why they stay if they do. `None` until a frame arrives.
+    prune: Option<(BTreeSet<String>, Option<KeepReason>)>,
     allow_delete: bool,
     confirm_delete_all: bool,
     source: BTreeSet<String>,
@@ -579,7 +593,9 @@ impl ReceiverEngine {
     /// fat-finger guard only).
     pub fn new(local: Vec<PathHash>, allow_delete: bool, confirm_delete_all: bool) -> Self {
         Self {
+            listed: local.iter().map(|p| p.path.clone()).collect(),
             local,
+            prune: None,
             allow_delete,
             confirm_delete_all,
             source: BTreeSet::new(),
@@ -610,22 +626,24 @@ impl ReceiverEngine {
 
     /// Our answer to the manifest, in wire-sized batches.
     pub fn ack_batches(&self) -> Vec<ControlFrame> {
-        let total = self.local.len();
-        if total == 0 {
-            return vec![ControlFrame::ManifestAck { files: Vec::new(), more: false }];
-        }
-        let mut out = Vec::new();
-        let mut sent = 0;
-        for batch in self.local.chunks(MANIFEST_BATCH) {
-            sent += batch.len();
-            out.push(ControlFrame::ManifestAck { files: batch.to_vec(), more: sent < total });
-        }
-        out
+        let empty = ControlFrame::ManifestAck { files: Vec::new(), more: false };
+        let runs = batch_list(&self.local, MANIFEST_BATCH, MAX_LIST_PAYLOAD, &empty);
+        let count = runs.len();
+        runs.into_iter()
+            .enumerate()
+            .map(|(i, run)| ControlFrame::ManifestAck { files: run.to_vec(), more: i + 1 < count })
+            .collect()
     }
 
-    /// Validate a `FileBegin` path before a single byte is written.
-    pub fn on_file_begin(&self, path: &str) -> Result<(), TransferError> {
-        validate_rel_path(path)
+    /// Validate a `FileBegin` path before a single byte is written. A file delivered in this run
+    /// is never pruned: its path leaves the listing and whatever the `Delete` frames collected.
+    pub fn on_file_begin(&mut self, path: &str) -> Result<(), TransferError> {
+        validate_rel_path(path)?;
+        self.listed.remove(path);
+        if let Some((collected, _)) = self.prune.as_mut() {
+            collected.remove(path);
+        }
+        Ok(())
     }
 
     /// Verify a finished file: `expected` from `FileEnd`, `actual` computed over
@@ -666,9 +684,35 @@ impl ReceiverEngine {
             });
         }
         // A path the receiver does not list is not its file to delete.
-        let listed: BTreeSet<&str> = self.local.iter().map(|p| p.path.as_str()).collect();
-        let prune = requested.iter().filter(|p| listed.contains(p.as_str())).cloned().collect();
-        Ok(DeleteDecision::Prune(prune))
+        Ok(DeleteDecision::Prune(self.only_listed(requested)))
+    }
+
+    fn only_listed(&self, requested: &[String]) -> Vec<String> {
+        requested.iter().filter(|p| self.listed.contains(p.as_str())).cloned().collect()
+    }
+
+    /// One `Delete` frame as it arrives: checked like a whole request
+    /// ([`Self::delete_decision`]) and collected. Nothing is deleted before [`Self::take_prune`],
+    /// so an unsafe path in any frame leaves every frame unapplied. A frame that had to be kept
+    /// keeps the whole prune.
+    pub fn on_delete(&mut self, requested: &[String]) -> Result<(), TransferError> {
+        let (paths, keep) = match self.delete_decision(requested)? {
+            DeleteDecision::Prune(paths) => (paths, None),
+            DeleteDecision::Keep { reason, .. } => (self.only_listed(requested), Some(reason)),
+        };
+        let (collected, kept_for) = self.prune.get_or_insert_with(Default::default);
+        collected.extend(paths);
+        *kept_for = kept_for.or(keep);
+        Ok(())
+    }
+
+    /// What to do with all the collected frames, to be called once, at `Done`; `None` when no
+    /// `Delete` frame arrived.
+    pub fn take_prune(&mut self) -> Option<DeleteDecision> {
+        self.prune.take().map(|(paths, keep)| match keep {
+            Some(reason) => DeleteDecision::Keep { count: paths.len(), reason },
+            None => DeleteDecision::Prune(paths.into_iter().collect()),
+        })
     }
 }
 
@@ -1175,7 +1219,7 @@ mod tests {
 
     #[test]
     fn file_begin_validates_the_path() {
-        let e = ReceiverEngine::new(vec![], false, false);
+        let mut e = ReceiverEngine::new(vec![], false, false);
         e.on_file_begin("sub/ok.txt").unwrap();
         assert_eq!(
             e.on_file_begin("/etc/passwd"),
@@ -1611,5 +1655,124 @@ mod tests {
         let other = ControlFrame::FileOk { path: "p".into() };
         assert_eq!(manifest_parts(&other), (Vec::new(), false));
         assert_eq!(ack_files(&other), Vec::new());
+    }
+
+    // ── task 313: list frames are cut by encoded size as well as by count ──
+
+    fn payload_len(frame: &ControlFrame) -> usize {
+        let bytes = crate::transfer::protocol::encode_frame(&crate::transfer::protocol::Frame::Control(frame.clone())).unwrap();
+        bytes.len() - crate::transfer::protocol::FRAME_HEADER_LEN
+    }
+
+    /// Every frame within the limit, the entries all there in order, `more` on all but the last,
+    /// and each frame full: the next entry would not have fitted, or the count limit was reached.
+    fn assert_cut_well<T: Clone + PartialEq + std::fmt::Debug + serde::Serialize>(
+        frames: &[ControlFrame],
+        parts: fn(&ControlFrame) -> (Vec<T>, bool),
+        all: &[T],
+    ) {
+        let mut joined = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let (files, more) = parts(frame);
+            assert!(payload_len(frame) <= MAX_LIST_PAYLOAD, "frame {i} holds {} bytes", payload_len(frame));
+            assert!(files.len() <= MANIFEST_BATCH, "frame {i} holds {} entries", files.len());
+            assert_eq!(more, i + 1 < frames.len(), "`more` of frame {i}");
+            joined.extend(files);
+            if i + 1 < frames.len() && parts(frame).0.len() < MANIFEST_BATCH {
+                let next = serde_json::to_vec(&all[joined.len()]).unwrap().len();
+                // +1: `false` is a byte longer than `true`; +1: the comma.
+                assert!(payload_len(frame) + 2 + next > MAX_LIST_PAYLOAD, "frame {i} is not full");
+            }
+        }
+        assert_eq!(joined, all);
+    }
+
+    fn manifest_items(frame: &ControlFrame) -> (Vec<FileEntry>, bool) {
+        manifest_parts(frame)
+    }
+
+    fn ack_items(frame: &ControlFrame) -> (Vec<PathHash>, bool) {
+        match frame {
+            ControlFrame::ManifestAck { files, more } => (files.clone(), *more),
+            _ => (Vec::new(), false),
+        }
+    }
+
+    fn long_names(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("{i:05}{}", "n".repeat(195))).collect()
+    }
+
+    fn check_both_lists(names: &[String]) {
+        let files: Vec<FileEntry> = names.iter().map(|n| f(n, &"ab".repeat(32))).collect();
+        let frames = SenderEngine::new(files.clone()).manifest_batches();
+        assert!(frames.len() > 1);
+        assert_cut_well(&frames, manifest_items, &files);
+
+        let local: Vec<PathHash> = names.iter().map(|n| ph(n, &"ab".repeat(32))).collect();
+        let frames = ReceiverEngine::new(local.clone(), false, false).ack_batches();
+        assert!(frames.len() > 1);
+        assert_cut_well(&frames, ack_items, &local);
+    }
+
+    #[test]
+    fn a_list_of_long_names_is_cut_by_size_in_both_directions() {
+        check_both_lists(&long_names(MANIFEST_BATCH));
+    }
+
+    #[test]
+    fn the_size_limit_is_on_the_encoded_bytes_not_on_the_path_length() {
+        // Quotes and backslashes double, a control character takes six bytes, and the non-ASCII
+        // letters are more than one byte each.
+        let odd: Vec<String> = (0..1500)
+            .map(|i| format!("{i}{}", "\"\\\u{1}\u{1f}\té漢😀".repeat(8)))
+            .collect();
+        check_both_lists(&odd);
+    }
+
+    #[test]
+    fn a_batch_of_exactly_the_limit_fits_and_one_byte_more_is_a_second_frame() {
+        let hash = "ab".repeat(32);
+        let envelope = payload_len(&ControlFrame::Manifest { files: Vec::new(), more: false });
+        let bare = serde_json::to_vec(&f("", &hash)).unwrap().len();
+        // Two entries and one comma.
+        let room = MAX_LIST_PAYLOAD - envelope - 1 - 2 * bare;
+        let (first, second) = (room / 2, room - room / 2);
+        let pair = |extra: usize| vec![f(&"a".repeat(first), &hash), f(&"b".repeat(second + extra), &hash)];
+
+        let fits = SenderEngine::new(pair(0)).manifest_batches();
+        assert_eq!(fits.len(), 1);
+        assert_eq!(payload_len(&fits[0]), MAX_LIST_PAYLOAD);
+        let over = SenderEngine::new(pair(1)).manifest_batches();
+        assert_cut_well(&over, manifest_items, &pair(1));
+        assert_eq!(over.len(), 2);
+    }
+
+    #[test]
+    fn short_names_keep_the_batches_of_512() {
+        let files: Vec<FileEntry> = (0..1300).map(|i| f(&format!("f{i}"), "h")).collect();
+        let sizes: Vec<usize> = SenderEngine::new(files).manifest_batches().iter().map(|b| manifest_parts(b).0.len()).collect();
+        assert_eq!(sizes, [512, 512, 276]);
+    }
+
+    #[test]
+    fn one_entry_over_the_limit_travels_alone_and_nothing_is_dropped() {
+        let big = "x".repeat(MAX_LIST_PAYLOAD + 100);
+        let files = vec![f("a", "h"), f(&big, "h"), f("z", "h")];
+        let frames = SenderEngine::new(files.clone()).manifest_batches();
+        let parts: Vec<(Vec<FileEntry>, bool)> = frames.iter().map(manifest_parts).collect();
+        assert_eq!(
+            parts,
+            [(vec![files[0].clone()], true), (vec![files[1].clone()], true), (vec![files[2].clone()], false)]
+        );
+        let alone = SenderEngine::new(vec![files[1].clone()]).manifest_batches();
+        assert_eq!(alone.len(), 1);
+        assert_eq!(manifest_parts(&alone[0]), (vec![files[1].clone()], false));
+        // An empty list is still one frame.
+        let none = SenderEngine::new(Vec::new()).manifest_batches();
+        assert_eq!(none, [ControlFrame::Manifest { files: Vec::new(), more: false }]);
+        assert_eq!(
+            ReceiverEngine::new(Vec::new(), false, false).ack_batches(),
+            [ControlFrame::ManifestAck { files: Vec::new(), more: false }]
+        );
     }
 }

@@ -85,6 +85,7 @@ mod webrtc;
   nullseal check server          Full backend diagnostic (config, DNS, TCP/TLS,
                                  web, core API, create-session, signaling, STUN, TURN)
   nullseal check turn            STUN/TURN reachability subset (is UDP/relay blocked?)
+                                 and the relay port test (result does not change the exit code)
   -s, --server <URL>             Override core API base (default: CLI_APPS_CORE_URL)
       --verbose                  Full per-probe checklist + IPs/URLs/srflx/relayed-addr
   Exit 0 only when the critical checks pass; non-zero otherwise.
@@ -242,7 +243,7 @@ enum CheckTarget {
         #[arg(short = 's', long = "server", help = "Override the core API base URL (default: CLI_APPS_CORE_URL)")]
         server: Option<String>,
     },
-    #[command(about = "STUN/TURN reachability subset: DNS + STUN Binding + TURN Allocate (is UDP/relay blocked?)")]
+    #[command(about = "STUN/TURN reachability subset: DNS + STUN Binding + TURN Allocate + relay port test (is UDP/relay blocked?)")]
     Turn {
         #[arg(short = 's', long = "server", help = "Override the core API base URL (default: CLI_APPS_CORE_URL)")]
         server: Option<String>,

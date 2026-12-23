@@ -63,7 +63,7 @@ impl SenderPeer {
 
         // Attempt TURN allocation (no-op if no TURN server configured)
         let turn_relay =
-            setup_turn(&socket, local_addr, &ice_servers, &mut rtc, &mut gathered).await;
+            setup_turn(&socket, local_addr, &ice_servers, &mut rtc, &mut gathered, relay_only).await;
 
         // Gathering is finished here — the CLI does not trickle, so whatever is
         // in `gathered` now is everything the peer will ever hear about.

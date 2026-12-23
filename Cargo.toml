@@ -116,6 +116,8 @@ wiremock    = "0.6"
 # reqwest 0.13 split `.query()` into its own feature; only the manage.rs tests use it, so it is dev-only.
 reqwest     = { version = "0.13", default-features = false, features = ["query"] }
 hex-literal = "1"
+# Task 312: builds the SCTP errors the event loop must tell apart. Tests only; str0m brings it.
+sctp-proto = "0.10"
 tempfile    = "3"
 
 # Development and test builds: optimise the key-derivation, hash and cipher crates

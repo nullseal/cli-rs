@@ -5,7 +5,8 @@ use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 use str0m::net::Protocol;
-use str0m::{Event, IceConnectionState, Input, Output, Rtc};
+use str0m::error::SctpError;
+use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcError};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -22,9 +23,15 @@ use super::{LoopCmd, LoopEvent, TurnRelay};
 pub(crate) struct IceDebug {
     pub local: Vec<CandidateInfo>,
     pub remote: Vec<CandidateInfo>,
-    /// Set when ICE reports Connected; the next outbound transmit reveals the
-    /// nominated pair, which we then log exactly once.
-    pending_pair_log: bool,
+    /// `--verbose` was on when the connection was set up. Off: nothing below is kept.
+    verbose: bool,
+    /// The pair (source, destination) the last data packet left on.
+    data_pair: Option<(SocketAddr, SocketAddr)>,
+    /// `ICE selected pair changed:` lines said so far.
+    pair_changes: usize,
+    /// Checks sent and answered, per pair, in the order the pairs were first seen. Said when
+    /// this value is dropped, which is when the connection's loop ends.
+    checks: Vec<PairChecks>,
     /// Failure lines already emitted. A refused destination fails on *every*
     /// packet, so without this one bad candidate would bury the log.
     seen_failures: std::collections::HashSet<String>,
@@ -35,12 +42,46 @@ pub(crate) struct IceDebug {
 /// produces endlessly varying errors.
 const MAX_LOGGED_FAILURES: usize = 32;
 
+/// The most `ICE selected pair changed:` lines one connection says.
+const MAX_PAIR_CHANGE_LINES: usize = 16;
+
+/// The first byte of a DTLS record that carries application data (RFC 6347). A STUN packet
+/// begins with 0 to 3.
+const DTLS_APPLICATION_DATA: u8 = 23;
+
+/// STUN message types (RFC 5389): a Binding request and a Binding success response.
+const STUN_BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
+const STUN_BINDING_SUCCESS: [u8; 2] = [0x01, 0x01];
+/// Every STUN message carries this in bytes 4 to 7.
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+/// The most pairs whose checks are counted, and the most `ICE checks:` lines said.
+const MAX_CHECKED_PAIRS: usize = 64;
+const MAX_CHECK_LINES: usize = 16;
+
+/// Whether `packet` is a STUN message of type `kind`.
+fn is_stun(packet: &[u8], kind: [u8; 2]) -> bool {
+    packet.len() >= 20 && packet[..2] == kind && packet[4..8] == STUN_MAGIC_COOKIE
+}
+
+/// The checks of one pair (source, destination).
+struct PairChecks {
+    pair: (SocketAddr, SocketAddr),
+    sent: u64,
+    answered: u64,
+    /// Data left on this pair.
+    data: bool,
+}
+
 impl IceDebug {
     pub fn new(local: Vec<CandidateInfo>, remote: Vec<CandidateInfo>) -> Self {
         IceDebug {
             local,
             remote,
-            pending_pair_log: false,
+            verbose: tracing_on(),
+            data_pair: None,
+            pair_changes: 0,
+            checks: Vec::new(),
             seen_failures: std::collections::HashSet::new(),
         }
     }
@@ -92,24 +133,148 @@ impl IceDebug {
         }
     }
 
-    /// ICE reached Connected/Completed — arm the one-shot selected-pair log.
-    fn arm_pair_log(&mut self) {
-        self.pending_pair_log = true;
-    }
-
-    /// Log the nominated pair once, on the first transmit after ICE connected.
-    fn note_transmit(&mut self, source: SocketAddr, destination: SocketAddr) {
-        if !self.pending_pair_log {
+    /// Look at one packet that left from `source` to `destination`: count a check, and note the
+    /// pair of data. Only DTLS application data names the pair the data uses: a connectivity
+    /// check may run on any other pair.
+    fn note_packet_sent(&mut self, source: SocketAddr, destination: SocketAddr, packet: &[u8]) {
+        if !self.verbose {
             return;
         }
-        self.pending_pair_log = false;
-        crate::commands::log::event(&ice_log::format_selected_pair(
-            &self.local,
-            &self.remote,
-            source,
-            destination,
-        ));
+        let pair = (source, destination);
+        if is_stun(packet, STUN_BINDING_REQUEST) {
+            if let Some(c) = self.checks.iter_mut().find(|c| c.pair == pair) {
+                c.sent += 1;
+            } else if self.checks.len() < MAX_CHECKED_PAIRS {
+                // Data never leaves before a check on its pair succeeded.
+                let data = self.data_pair == Some(pair);
+                self.checks.push(PairChecks { pair, sent: 1, answered: 0, data });
+            }
+        } else if packet.first() == Some(&DTLS_APPLICATION_DATA) {
+            if let Some(c) = self.checks.iter_mut().find(|c| c.pair == pair) {
+                c.data = true;
+            }
+            self.note_data_pair(source, destination);
+        }
     }
+
+    /// Look at one packet that reached `local` from `peer`, directly or in a Data indication:
+    /// count an answer to a check of that pair.
+    fn note_packet_received(&mut self, local: SocketAddr, peer: SocketAddr, packet: &[u8]) {
+        if !self.verbose || !is_stun(packet, STUN_BINDING_SUCCESS) {
+            return;
+        }
+        if let Some(c) = self.checks.iter_mut().find(|c| c.pair == (local, peer)) {
+            c.answered += 1;
+        }
+    }
+
+    /// One line per pair that had checks: the pairs with data first, then by checks sent.
+    fn check_lines(&self) -> Vec<String> {
+        let mut pairs: Vec<&PairChecks> = self.checks.iter().collect();
+        pairs.sort_by_key(|c| std::cmp::Reverse((c.data, c.sent)));
+        pairs
+            .into_iter()
+            .take(MAX_CHECK_LINES)
+            .map(|c| {
+                format!(
+                    "ICE checks: {} \u{2014} {} sent, {} answered",
+                    ice_log::format_pair(&self.local, &self.remote, c.pair.0, c.pair.1),
+                    c.sent,
+                    c.answered,
+                )
+            })
+            .collect()
+    }
+
+    /// Say the data's pair the first time, and each time it changes (up to a cap).
+    fn note_data_pair(&mut self, source: SocketAddr, destination: SocketAddr) {
+        let format = match self.data_pair {
+            Some(pair) if pair == (source, destination) => return,
+            None => ice_log::format_selected_pair,
+            Some(_) => {
+                self.data_pair = Some((source, destination));
+                if self.pair_changes >= MAX_PAIR_CHANGE_LINES {
+                    return;
+                }
+                self.pair_changes += 1;
+                ice_log::format_changed_pair
+            }
+        };
+        self.data_pair = Some((source, destination));
+        crate::commands::log::event(&format(&self.local, &self.remote, source, destination));
+    }
+}
+
+/// The loop owns this value, so the checks are said however the loop ends: each of its returns,
+/// and a runtime that shuts down while it still runs (`get` does not wait for the loop).
+impl Drop for IceDebug {
+    fn drop(&mut self) {
+        // A print that panics (stderr's reader gone) while unwinding would abort the process.
+        if std::thread::panicking() {
+            return;
+        }
+        for line in self.check_lines() {
+            crate::commands::log::event(&line);
+        }
+    }
+}
+
+/// Whether this connection keeps the `--verbose` pair and check bookkeeping.
+fn tracing_on() -> bool {
+    let on = crate::commands::log::is_verbose();
+    #[cfg(test)]
+    let on = on || test_trace::is_on();
+    on
+}
+
+/// Test seam (compiled in tests only): turns the `--verbose` bookkeeping on for the connections
+/// this thread creates, without changing the process-wide verbosity. The lines themselves are
+/// captured at any verbosity.
+#[cfg(test)]
+pub(super) mod test_trace {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(in crate::webrtc) struct Guard;
+
+    pub(in crate::webrtc) fn on() -> Guard {
+        ON.with(|c| c.set(true));
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ON.with(|c| c.set(false));
+        }
+    }
+
+    pub(super) fn is_on() -> bool {
+        ON.with(Cell::get)
+    }
+}
+
+/// The largest message str0m 0.26.0 can ever take: `Channel::write` accepts a message only if it
+/// fits whole in the SCTP send buffer, `DEFAULT_MAX_BUFFERED_AMOUNT` (128 KiB). The constant is
+/// private to str0m, and the CLI does not change the buffer.
+const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+
+/// How sctp-proto 0.10.9 words `ErrOutboundPacketTooLarge`, a message over the limit the peer
+/// announced. The variant belongs to a crate the CLI does not depend on, and the same str0m
+/// wrapper carries the errors of a stream that is closing, so the text is what tells them apart.
+const OVER_PEER_LIMIT: &str = "outbound packet larger than maximum message size";
+
+/// The error text when a message of `len` bytes can never be sent; `None` when it went out, or
+/// when waiting is right (a full buffer, a channel not yet open or already closing).
+fn unsendable(written: &Result<bool, RtcError>, len: usize) -> Option<String> {
+    let limit = match written {
+        Ok(false) if len > MAX_MESSAGE_BYTES => format!(" (at most {MAX_MESSAGE_BYTES} bytes)"),
+        Err(RtcError::Sctp(SctpError::Proto(e))) if e.to_string() == OVER_PEER_LIMIT => String::new(),
+        _ => return None,
+    };
+    Some(format!("a message of {len} bytes is too large for this connection{limit}"))
 }
 
 /// A pending frame queued for SCTP delivery (text or binary).
@@ -342,14 +507,19 @@ pub async fn run(
                             break;
                         };
                         if let Some(mut ch) = rtc.channel(id) {
-                            match ch.write(frame.is_binary(), frame.as_bytes()) {
+                            let written = ch.write(frame.is_binary(), frame.as_bytes());
+                            if let Some(text) = unsendable(&written, frame.as_bytes().len()) {
+                                let _ = event_tx.send(LoopEvent::Error(text));
+                                return;
+                            }
+                            match written {
                                 Ok(true) => {
                                     #[cfg(test)]
                                     super::dc_tap::record(frame.is_binary(), frame.as_bytes());
                                     pending_sends.pop_front();
                                     drained += 1;
                                 }
-                                _ => break, // SCTP buffer full or error, wait for acks
+                                _ => break, // SCTP buffer full or closing, wait for acks or the close
                             }
                         } else {
                             break;
@@ -410,6 +580,7 @@ pub async fn run(
                                         if src == relay.server_addr {
                                             // Packet from TURN server — Data indication or control response
                                             if let Some((peer, data)) = indication::parse_data_indication(&buf[..n]) {
+                                                ice_debug.note_packet_received(relay.relay_addr, peer, &data);
                                                 // Unwrap Data indication → feed str0m as relay traffic
                                                 if let Ok(receive) = str0m::net::Receive::new(
                                                     Protocol::Udp, peer, relay.relay_addr, &data,
@@ -430,6 +601,7 @@ pub async fn run(
                                         }
                                     }
                                     // Direct ICE traffic — feed str0m unchanged
+                                    ice_debug.note_packet_received(local_addr, src, &buf[..n]);
                                     if let Ok(receive) = str0m::net::Receive::new(
                                         Protocol::Udp, src, local_addr, &buf[..n],
                                     ) {
@@ -510,9 +682,8 @@ pub async fn run(
                 }
 
                 Ok(Output::Transmit(t)) => {
-                    // The first transmit after ICE reports Connected rides the
-                    // nominated pair — that is our selected-pair line.
-                    ice_debug.note_transmit(t.source, t.destination);
+                    // Whether the packet left this host: a dropped or refused one names no pair.
+                    let mut sent = false;
                     if let Some(ref mut relay) = turn_relay {
                         match route_of(t.source, t.destination, relay.relay_addr) {
                             Route::SkipPrivatePeer => {
@@ -529,31 +700,39 @@ pub async fn run(
                                 let outs = relay.control.want_permission(t.destination, Instant::now());
                                 send_control(outs, &socket, relay.server_addr, &mut ice_debug).await;
                                 let ind = indication::build_send_indication(&t.destination, &t.contents);
-                                if let Err(e) = socket.send_to(&ind, relay.server_addr).await {
-                                    ice_debug.note_failure(ice_log::format_send_failure(
+                                match socket.send_to(&ind, relay.server_addr).await {
+                                    Ok(_) => sent = true,
+                                    Err(e) => ice_debug.note_failure(ice_log::format_send_failure(
                                         &format!("via TURN relay, peer {}", t.destination),
                                         relay.server_addr,
                                         &e,
-                                    ));
+                                    )),
                                 }
                             }
                             Route::Direct => {
                                 // Direct send (host/srflx candidate)
-                                if let Err(e) = socket.send_to(&t.contents, t.destination).await {
-                                    ice_debug.note_failure(ice_log::format_send_failure(
+                                match socket.send_to(&t.contents, t.destination).await {
+                                    Ok(_) => sent = true,
+                                    Err(e) => ice_debug.note_failure(ice_log::format_send_failure(
                                         "direct",
                                         t.destination,
                                         &e,
-                                    ));
+                                    )),
                                 }
                             }
                         }
-                    } else if let Err(e) = socket.send_to(&t.contents, t.destination).await {
-                        ice_debug.note_failure(ice_log::format_send_failure(
-                            "direct",
-                            t.destination,
-                            &e,
-                        ));
+                    } else {
+                        match socket.send_to(&t.contents, t.destination).await {
+                            Ok(_) => sent = true,
+                            Err(e) => ice_debug.note_failure(ice_log::format_send_failure(
+                                "direct",
+                                t.destination,
+                                &e,
+                            )),
+                        }
+                    }
+                    if sent {
+                        ice_debug.note_packet_sent(t.source, t.destination, &t.contents);
                     }
                 }
 
@@ -571,12 +750,6 @@ pub async fn run(
                                 "ICE connection state: {}",
                                 format!("{state:?}").to_lowercase()
                             ));
-                            if matches!(
-                                state,
-                                IceConnectionState::Connected | IceConnectionState::Completed
-                            ) {
-                                ice_debug.arm_pair_log();
-                            }
                         }
                         Event::ChannelOpen(id, _label) => {
                             if channel_id.map_or(true, |cid| cid == id) {
@@ -1061,6 +1234,8 @@ mod tests {
         sends_after_death: usize,
         /// Set when a relay that dies like coturn 4.12.0 saw its first Send to 192.168.x.x.
         died: bool,
+        /// Binding requests seen in Send indications, and so answered (see `answers_checks`).
+        checks_seen: usize,
     }
 
     /// How a run of the fake relay is set up. `Default` is the 438 tests' setup.
@@ -1082,6 +1257,9 @@ mod tests {
         settle: Duration,
         /// Stop listening after this long whatever happened.
         limit: Duration,
+        /// Answer each Binding request inside a Send indication with a success response, an
+        /// error response and a Binding indication, all inside Data indications.
+        answers_checks: bool,
     }
 
     impl FakeRelay {
@@ -1095,6 +1273,7 @@ mod tests {
                 expect: vec![remote],
                 settle: Duration::ZERO,
                 limit: Duration::from_secs(8),
+                answers_checks: false,
             }
         }
     }
@@ -1180,6 +1359,7 @@ mod tests {
             let mut send_peers: Vec<SocketAddr> = Vec::new();
             let mut sends_after_death = 0usize;
             let mut died = false;
+            let mut checks_seen = 0usize;
             let mut granted = false;
             let mut done_at: Option<Instant> = None;
             let deadline = tokio::time::Instant::now() + setup.limit;
@@ -1198,6 +1378,21 @@ mod tests {
                     if died {
                         sends_after_death += 1;
                         continue;
+                    }
+                    if setup.answers_checks {
+                        // The payload, read the way the loop reads a Data indication.
+                        let mut as_data = buf[..n].to_vec();
+                        as_data[1] = 0x17;
+                        if let Some((to, payload)) = indication::parse_data_indication(&as_data) {
+                            if payload.starts_with(&[0x00, 0x01]) {
+                                checks_seen += 1;
+                                for class in [[0x01, 0x01], [0x01, 0x11], [0x00, 0x11]] {
+                                    let mut reply = indication::build_send_indication(&to, &stun(class));
+                                    reply[1] = 0x17;
+                                    fake.send_to(&reply, from).await.unwrap();
+                                }
+                            }
+                        }
                     }
                     if let Some(p) = peer {
                         send_peers.push(p);
@@ -1240,7 +1435,7 @@ mod tests {
                     done_at = Some(Instant::now());
                 }
             }
-            RelayRun { permissions, sends, send_peers, sends_after_death, died }
+            RelayRun { permissions, sends, send_peers, sends_after_death, died, checks_seen }
         };
 
         tokio::select! {
@@ -1316,6 +1511,7 @@ mod tests {
             relay_only: true,
             settle: Duration::ZERO,
             limit: Duration::from_secs(8),
+            answers_checks: false,
         }
     }
 
@@ -1426,6 +1622,487 @@ mod tests {
     #[tokio::test]
     async fn a_relay_in_10_x_still_serves_a_private_peer() {
         a_private_peer_is_still_served_through("10.1.2.3:49152").await;
+    }
+
+    // ── --verbose tells the truth about the path (task 312) ──
+
+    use crate::commands::log::take_captured;
+
+    /// A STUN message with these two type bytes: request 00 01, success 01 01, error 01 11,
+    /// indication 00 11.
+    fn stun(kind: [u8; 2]) -> Vec<u8> {
+        let mut m = vec![kind[0], kind[1], 0, 0, 0x21, 0x12, 0xA4, 0x42];
+        m.extend_from_slice(&[7; 12]);
+        m
+    }
+
+    const REQUEST: [u8; 2] = [0x00, 0x01];
+    const SUCCESS: [u8; 2] = [0x01, 0x01];
+
+    /// A DTLS record of application data (content type 23).
+    fn dtls_data() -> Vec<u8> {
+        vec![23, 0xfe, 0xfd, 0, 1, 0, 0]
+    }
+
+    fn tracing_debug() -> IceDebug {
+        let _ = take_captured();
+        let mut dbg = IceDebug::new(Vec::new(), Vec::new());
+        dbg.verbose = true;
+        dbg
+    }
+
+    fn lines_with(lines: &[String], text: &str) -> Vec<String> {
+        lines.iter().filter(|l| l.contains(text)).cloned().collect()
+    }
+
+    /// The pair lines, each shortened to its marker and the remote address.
+    fn pair_lines(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.contains("ICE selected pair"))
+            .map(|l| {
+                let kind = if l.contains("pair changed:") { "changed" } else { "first" };
+                format!("{kind} {}", l.rsplit(' ').next().unwrap())
+            })
+            .collect()
+    }
+
+    const HERE: &str = "127.0.0.1:41000";
+    const A: &str = "127.0.0.1:42001";
+    const B: &str = "127.0.0.1:42002";
+    const C: &str = "127.0.0.1:42003";
+
+    #[test]
+    fn a_check_on_one_pair_then_data_on_another_names_the_datas_pair_once() {
+        let mut dbg = tracing_debug();
+        dbg.note_packet_sent(addr(HERE), addr(A), &stun(REQUEST));
+        dbg.note_packet_sent(addr(HERE), addr(B), &dtls_data());
+        dbg.note_packet_sent(addr(HERE), addr(B), &dtls_data());
+        dbg.note_packet_sent(addr(HERE), addr(A), &stun(REQUEST));
+        dbg.note_packet_sent(addr(HERE), addr(B), &dtls_data());
+        assert_eq!(pair_lines(&take_captured()), [format!("first {B}")]);
+    }
+
+    #[test]
+    fn only_application_data_counts_as_data() {
+        let mut dbg = tracing_debug();
+        // A handshake record, an alert, a STUN indication, nothing at all.
+        for packet in [vec![22u8, 0xfe], vec![21, 0xfe], stun([0x00, 0x11]), Vec::new()] {
+            dbg.note_packet_sent(addr(HERE), addr(A), &packet);
+        }
+        assert_eq!(pair_lines(&take_captured()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_change_of_the_datas_pair_is_said() {
+        let mut dbg = tracing_debug();
+        for to in [B, B, C, C, B] {
+            dbg.note_packet_sent(addr(HERE), addr(to), &dtls_data());
+        }
+        let lines = take_captured();
+        assert_eq!(pair_lines(&lines), [format!("first {B}"), format!("changed {C}"), format!("changed {B}")]);
+        assert!(lines[1].contains("ICE selected pair changed: local unknown udp 127.0.0.1:41000 \u{2194} remote unknown udp "), "{}", lines[1]);
+    }
+
+    #[test]
+    fn at_most_sixteen_changes_are_said() {
+        let mut dbg = tracing_debug();
+        // One first line, then seventeen changes.
+        for i in 0..18 {
+            dbg.note_packet_sent(addr(HERE), addr([B, C][i % 2]), &dtls_data());
+        }
+        let lines = take_captured();
+        assert_eq!(lines_with(&lines, "ICE selected pair:").len(), 1);
+        assert_eq!(lines_with(&lines, "ICE selected pair changed:").len(), 16);
+    }
+
+    #[test]
+    fn checks_are_counted_per_pair_and_said_once_data_pairs_first() {
+        let mut dbg = tracing_debug();
+        dbg.local = vec![ice_log::parse_candidate_line("candidate:1 1 udp 1 127.0.0.1 41000 typ host").unwrap()];
+        for _ in 0..5 {
+            dbg.note_packet_sent(addr(HERE), addr(A), &stun(REQUEST));
+        }
+        for _ in 0..3 {
+            dbg.note_packet_sent(addr(HERE), addr(B), &stun(REQUEST));
+        }
+        dbg.note_packet_sent(addr(HERE), addr(C), &stun(REQUEST));
+        dbg.note_packet_received(addr(HERE), addr(B), &stun(SUCCESS));
+        dbg.note_packet_received(addr(HERE), addr(B), &stun(SUCCESS));
+        // None of these is an answer to our check: an error, an indication, a request, data.
+        for kind in [[0x01, 0x11], [0x00, 0x11], REQUEST] {
+            dbg.note_packet_received(addr(HERE), addr(B), &stun(kind));
+        }
+        dbg.note_packet_received(addr(HERE), addr(B), &dtls_data());
+        // Nor is an answer we send, or an indication we send, a check of ours.
+        dbg.note_packet_sent(addr(HERE), addr(A), &stun(SUCCESS));
+        dbg.note_packet_sent(addr(HERE), addr(A), &stun([0x00, 0x11]));
+        // A request's type without the STUN magic cookie is not a STUN message.
+        let mut no_cookie = stun(REQUEST);
+        no_cookie[4..8].fill(0);
+        dbg.note_packet_sent(addr(HERE), addr(A), &no_cookie);
+        // A pair with data but no check has no line.
+        dbg.note_packet_sent(addr(HERE), addr("127.0.0.1:42004"), &dtls_data());
+        dbg.note_packet_sent(addr(HERE), addr(C), &dtls_data());
+        let _ = take_captured();
+        drop(dbg);
+        let head = "ICE checks: local host udp 127.0.0.1:41000 \u{2194} remote unknown udp ";
+        let said = take_captured();
+        assert_eq!(
+            said.iter().map(|l| l.trim_start_matches([' ', '\u{b7}'])).collect::<Vec<_>>(),
+            [
+                format!("{head}{C} \u{2014} 1 sent, 0 answered"),
+                format!("{head}{A} \u{2014} 5 sent, 0 answered"),
+                format!("{head}{B} \u{2014} 3 sent, 2 answered"),
+            ]
+        );
+    }
+
+    /// A print that panics while the thread is already unwinding aborts the process, so the drop
+    /// says nothing then.
+    #[test]
+    fn no_checks_line_is_printed_while_the_thread_unwinds() {
+        let mut dbg = tracing_debug();
+        dbg.note_packet_sent(addr(HERE), addr(A), &stun(REQUEST));
+        assert_eq!(dbg.checks.len(), 1);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _owned = dbg;
+            panic!("a panic in the loop");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(lines_with(&take_captured(), "ICE checks:"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sixty_four_pairs_are_kept_and_sixteen_lines_said() {
+        let mut dbg = tracing_debug();
+        for port in 0..80u16 {
+            dbg.note_packet_sent(addr(HERE), SocketAddr::from(([127, 0, 0, 1], 43000 + port)), &stun(REQUEST));
+        }
+        assert_eq!(dbg.checks.len(), 64);
+        drop(dbg);
+        assert_eq!(lines_with(&take_captured(), "ICE checks:").len(), 16);
+    }
+
+    #[test]
+    fn nothing_is_counted_or_said_without_verbose() {
+        let _ = take_captured();
+        let mut dbg = IceDebug::new(Vec::new(), Vec::new());
+        assert!(!dbg.verbose);
+        dbg.note_packet_sent(addr(HERE), addr(A), &stun(REQUEST));
+        dbg.note_packet_sent(addr(HERE), addr(A), &dtls_data());
+        assert!(dbg.checks.is_empty());
+        drop(dbg);
+        assert_eq!(take_captured(), Vec::<String>::new());
+    }
+
+    /// Through the loop and the relay: the checks in Send indications are counted as sent, the
+    /// success responses in Data indications as answered, the error and the indication as neither.
+    #[tokio::test]
+    async fn checks_through_the_relay_are_counted_from_both_indications() {
+        let _trace = test_trace::on();
+        let _ = take_captured();
+        let mut run = setup("127.0.0.1:49152", &[PUBLIC_PEER]);
+        run.answers_checks = true;
+        run.expect = vec![];
+        run.limit = Duration::from_secs(3);
+        let seen = run_fake_relay(run, |_| Reply::Success).await;
+        let said = lines_with(&take_captured(), "ICE checks:");
+        assert!(seen.checks_seen > 0);
+        assert_eq!(said.len(), 1, "{said:?}");
+        let n = seen.checks_seen;
+        assert!(said[0].ends_with(&format!("127.0.0.1:49152 \u{2194} remote unknown udp {PUBLIC_PEER} \u{2014} {n} sent, {n} answered")), "{said:?} for {n}");
+    }
+
+    #[tokio::test]
+    async fn a_skipped_private_peer_has_no_checks_line() {
+        let _trace = test_trace::on();
+        let _ = take_captured();
+        let mut run = setup(PUBLIC_RELAY, &[PRIVATE_PEER, PUBLIC_PEER]);
+        run.expect = vec![addr(PUBLIC_PEER)];
+        run.settle = Duration::from_millis(1000);
+        let _ = run_fake_relay(run, |_| Reply::Success).await;
+        let said = lines_with(&take_captured(), "ICE checks:");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(PUBLIC_PEER), "{said:?}");
+    }
+
+    // ── real peers on 127.0.0.1 (task 312) ──
+
+    use crate::webrtc::{ReceiverPeer, SenderPeer, SessionMode};
+
+    const WAIT: Duration = Duration::from_secs(20);
+    const LOOPBACK: Option<std::net::IpAddr> = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    /// A sender and a receiver with their channel open. `answer_edit` changes the SDP answer on
+    /// its way to the sender.
+    async fn open_pair(answer_edit: fn(String) -> String) -> (SenderPeer, ReceiverPeer, Value) {
+        let mut sender = SenderPeer::new(vec![], LOOPBACK, SessionMode::Local).await.unwrap();
+        let offer = sender.offer_sdp_json();
+        let mut receiver = ReceiverPeer::from_offer(offer.clone(), vec![], LOOPBACK, SessionMode::Local).await.unwrap();
+        let mut answer = receiver.answer_sdp_json();
+        answer["sdp"] = Value::String(answer_edit(answer["sdp"].as_str().unwrap().to_owned()));
+        sender.handle_answer(answer).await.unwrap();
+        assert!(matches!(tokio::time::timeout(WAIT, sender.next_event()).await, Ok(Some(LoopEvent::ChannelOpen))));
+        assert!(matches!(tokio::time::timeout(WAIT, receiver.next_event()).await, Ok(Some(LoopEvent::ChannelOpen))));
+        (sender, receiver, offer)
+    }
+
+    /// `count` frames of exactly `len` bytes each, sealed by the real sealing code (one key
+    /// derivation for all of them).
+    fn sealed_frames(count: usize, len: usize) -> Vec<crate::crypto::Sealed> {
+        let mut cipher = crate::crypto::StreamCipher::new("a test password", (count * len) as u64);
+        let plain = vec![7u8; len - 16];
+        (0..count)
+            .map(|_| {
+                let frame = cipher.encrypt_chunk(&plain).unwrap().into_sealed_frame(&[]);
+                assert_eq!(frame.as_bytes().len(), len);
+                frame
+            })
+            .collect()
+    }
+
+    fn sealed_frame(len: usize) -> crate::crypto::Sealed {
+        sealed_frames(1, len).remove(0)
+    }
+
+    /// How a bare str0m peer ends things. It pumps for 200 ms after its channel opened (so the
+    /// sender sees it open too), then reads nothing for half a second, so the sender's frames are
+    /// still queued when the end arrives.
+    #[derive(Clone, Copy)]
+    enum PeerEnd {
+        Connection,
+        Channel,
+    }
+
+    fn bare_peer(offer: &Value, end: PeerEnd) -> (Value, std::thread::JoinHandle<()>) {
+        use str0m::net::Receive;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        let (mut rtc, _) = crate::webrtc::build_rtc(local, SessionMode::Local).unwrap();
+        let offer = str0m::change::SdpOffer::from_sdp_string(offer["sdp"].as_str().unwrap()).unwrap();
+        let answer = rtc.sdp_api().accept_offer(offer).unwrap();
+        let answer = serde_json::json!({ "type": "answer", "sdp": answer.to_sdp_string() });
+        let handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut opened: Option<(Instant, ChannelId)> = None;
+            let mut ended: Option<Instant> = None;
+            let mut buf = vec![0u8; 2000];
+            while started.elapsed() < WAIT && ended.is_none_or(|t| t.elapsed() < Duration::from_secs(2)) {
+                if let (None, Some((_, id))) = (ended, opened.filter(|(at, _)| at.elapsed() > Duration::from_millis(200))) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    match end {
+                        PeerEnd::Connection => {
+                            let _ = rtc.close();
+                        }
+                        PeerEnd::Channel => rtc.direct_api().close_data_channel(id),
+                    }
+                    ended = Some(Instant::now());
+                }
+                let wait = match rtc.poll_output() {
+                    Ok(Output::Timeout(t)) => t.saturating_duration_since(Instant::now()),
+                    Ok(Output::Transmit(t)) => {
+                        let _ = socket.send_to(&t.contents, t.destination);
+                        continue;
+                    }
+                    Ok(Output::Event(Event::ChannelOpen(id, _))) => {
+                        opened = Some((Instant::now(), id));
+                        continue;
+                    }
+                    Ok(Output::Event(_)) => continue,
+                    Err(_) => return,
+                };
+                socket.set_read_timeout(Some(wait.clamp(Duration::from_millis(1), Duration::from_millis(50)))).unwrap();
+                match socket.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if let Ok(r) = Receive::new(Protocol::Udp, src, local, &buf[..n]) {
+                            if rtc.handle_input(Input::Receive(Instant::now(), r)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+                    }
+                }
+            }
+        });
+        (answer, handle)
+    }
+
+    /// The sender with far more queued than a buffer holds; the peer then ends.
+    async fn queued_frames_when_the_peer_ends(end: PeerEnd, len: usize) -> (SenderPeer, Value) {
+        let mut sender = SenderPeer::new(vec![], LOOPBACK, SessionMode::Local).await.unwrap();
+        let offer = sender.offer_sdp_json();
+        // Sealed before the peers talk: the key derivation blocks this thread.
+        let frames = sealed_frames(24, len);
+        let (answer, _peer) = bare_peer(&offer, end);
+        sender.handle_answer(answer).await.unwrap();
+        assert!(matches!(tokio::time::timeout(WAIT, sender.next_event()).await, Ok(Some(LoopEvent::ChannelOpen))));
+        for frame in frames {
+            sender.send_binary(frame).await.unwrap();
+        }
+        let event = tokio::time::timeout(WAIT, sender.next_event()).await.expect("the end is reported");
+        match event {
+            Some(LoopEvent::Done) => {}
+            Some(LoopEvent::Error(text)) => panic!("a normal end reported as an error: {text}"),
+            _ => panic!("expected Done"),
+        }
+        (sender, offer)
+    }
+
+    /// The sender's next event after it was asked to send one frame, within five seconds.
+    async fn after_sending(sender: &mut SenderPeer, len: usize) -> Option<LoopEvent> {
+        sender.send_binary(sealed_frame(len)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sender.next_event())
+            .await
+            .expect("an error within five seconds, not a silent hang")
+    }
+
+    #[tokio::test]
+    async fn a_frame_larger_than_the_buffer_ends_the_transfer_with_an_error_naming_the_size() {
+        let (mut sender, _receiver, _) = open_pair(|sdp| sdp).await;
+        let event = after_sending(&mut sender, 131_073).await;
+        assert_eq!(
+            error_text(event).as_deref(),
+            Some("a message of 131073 bytes is too large for this connection (at most 131072 bytes)")
+        );
+        tokio::time::timeout(WAIT, sender.wait_closed()).await.expect("the loop has ended");
+    }
+
+    /// str0m's buffer limit, pinned: an upgrade that moves it fails here.
+    #[tokio::test]
+    async fn a_frame_of_exactly_131072_bytes_is_delivered() {
+        let (sender, mut receiver, _) = open_pair(|sdp| sdp).await;
+        sender.send_binary(sealed_frame(131_072)).await.unwrap();
+        match tokio::time::timeout(WAIT, receiver.next_event()).await.expect("it arrives") {
+            Some(LoopEvent::BinaryData(data)) => assert_eq!(data.len(), 131_072),
+            _ => panic!("expected the frame"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_over_the_peers_announced_limit_ends_the_transfer_with_an_error() {
+        let (mut sender, _receiver, _) = open_pair(|sdp| {
+            assert!(sdp.contains("a=max-message-size:262144"), "{sdp}");
+            sdp.replace("a=max-message-size:262144", "a=max-message-size:1000")
+        })
+        .await;
+        let event = after_sending(&mut sender, 2_000).await;
+        assert_eq!(error_text(event).as_deref(), Some("a message of 2000 bytes is too large for this connection"));
+    }
+
+    #[test]
+    fn only_a_write_that_can_never_succeed_is_fatal() {
+        use str0m::error::SctpError;
+        use str0m::RtcError;
+        let full = 131_072;
+        assert_eq!(unsendable(&Ok(true), full + 1), None);
+        assert_eq!(unsendable(&Ok(false), 16_384), None, "a full buffer: wait");
+        assert_eq!(unsendable(&Ok(false), full), None, "it fits an empty buffer: wait");
+        assert!(unsendable(&Ok(false), full + 1).is_some());
+        let closing = Err(RtcError::Sctp(SctpError::WriteBeforeEstablished));
+        assert_eq!(unsendable(&closing, 16_384), None, "a normal end: wait for the close event");
+        // The other errors the same str0m wrapper carries.
+        let proto = |e: sctp_proto::Error| Err(RtcError::Sctp(SctpError::Proto(e)));
+        assert_eq!(unsendable(&proto(sctp_proto::Error::ErrStreamClosed), 16_384), None);
+        assert_eq!(unsendable(&proto(sctp_proto::Error::ErrPayloadDataStateNotExist), 16_384), None);
+        assert!(unsendable(&proto(sctp_proto::Error::ErrOutboundPacketTooLarge), 16_384).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_buffer_that_is_only_full_drains_and_everything_arrives() {
+        let (sender, mut receiver, _) = open_pair(|sdp| sdp).await;
+        let frames = 200;
+        let sending = async {
+            for frame in sealed_frames(frames, 16_384) {
+                sender.send_binary(frame).await.unwrap();
+            }
+        };
+        let receiving = async {
+            let mut got = 0;
+            while got < frames {
+                match tokio::time::timeout(WAIT, receiver.next_event()).await.expect("the frames arrive") {
+                    Some(LoopEvent::BinaryData(d)) => {
+                        assert_eq!(d.len(), 16_384);
+                        got += 1;
+                    }
+                    _ => panic!("only data is expected"),
+                }
+            }
+        };
+        tokio::join!(sending, receiving);
+    }
+
+    #[tokio::test]
+    async fn frames_still_queued_when_the_peer_closes_the_connection_give_done() {
+        queued_frames_when_the_peer_ends(PeerEnd::Connection, 16_384).await;
+    }
+
+    #[tokio::test]
+    async fn frames_still_queued_when_the_peer_closes_the_channel_give_done() {
+        for len in [10_000, 16_384, 60_000] {
+            queued_frames_when_the_peer_ends(PeerEnd::Channel, len).await;
+        }
+    }
+
+    // ── the lines, from real peers ──
+
+    /// The host port a description carries.
+    fn port_in(description: &Value) -> String {
+        let sdp = description["sdp"].as_str().unwrap();
+        let line = sdp.lines().find(|l| l.starts_with("a=candidate:")).unwrap();
+        format!("127.0.0.1:{}", line.split_whitespace().nth(5).unwrap())
+    }
+
+    /// The checks lines of the loop whose own address is `local`.
+    fn checks_of(local: &str) -> Vec<String> {
+        lines_with(&take_captured(), &format!("ICE checks: local host udp {local} "))
+    }
+
+    fn one_answered_line(said: &[String]) {
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(" sent, ") && !said[0].ends_with(" 0 answered"), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn closed_by_us_one_pair_line_for_the_data_and_the_checks_once() {
+        let _trace = test_trace::on();
+        let _ = take_captured();
+        let (sender, mut receiver, offer) = open_pair(|sdp| sdp).await;
+        for _ in 0..5 {
+            sender.send_binary(sealed_frame(1_000)).await.unwrap();
+            assert!(matches!(tokio::time::timeout(WAIT, receiver.next_event()).await, Ok(Some(LoopEvent::BinaryData(_)))));
+        }
+        sender.close();
+        tokio::time::timeout(WAIT, sender.wait_closed()).await.expect("the loop ends");
+        let lines = take_captured();
+        let us = port_in(&offer);
+        let ours = lines_with(&lines, &format!("ICE selected pair: local host udp {us} "));
+        assert_eq!(ours.len(), 1, "{lines:?}");
+        assert!(lines_with(&lines, "ICE selected pair changed").is_empty(), "{lines:?}");
+        one_answered_line(&lines_with(&lines, &format!("ICE checks: local host udp {us} ")));
+    }
+
+    #[tokio::test]
+    async fn closed_by_the_peer_the_checks_are_said_once() {
+        let _trace = test_trace::on();
+        let _ = take_captured();
+        let (_sender, offer) = queued_frames_when_the_peer_ends(PeerEnd::Connection, 16_384).await;
+        one_answered_line(&checks_of(&port_in(&offer)));
+    }
+
+    #[tokio::test]
+    async fn ice_disconnected_the_checks_are_said_once() {
+        let _trace = test_trace::on();
+        let _ = take_captured();
+        let (mut sender, receiver, offer) = open_pair(|sdp| sdp).await;
+        let their_port: u16 = port_in(&receiver.answer_sdp_json()).rsplit(':').next().unwrap().parse().unwrap();
+        let _muted = test_mute::mute(their_port);
+        let event = tokio::time::timeout(Duration::from_secs(120), sender.next_event()).await.expect("ICE gives up");
+        assert_eq!(error_text(event).as_deref(), Some("ICE disconnected (network change or peer lost)"));
+        tokio::time::timeout(WAIT, sender.wait_closed()).await.expect("the loop ends");
+        one_answered_line(&checks_of(&port_in(&offer)));
     }
 
     /// "event loop closed" is said when the loop is gone, and only then.

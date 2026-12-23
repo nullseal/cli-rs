@@ -10,7 +10,7 @@
 //! is length-prefixed by `transfer::protocol`, then sealed with the session's
 //! `StreamCipher` (one keyed stream per direction, so nonces never repeat).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use crate::transfer::engine::{
 };
 use crate::transfer::protocol::{
     decode_message, encode_frame, ControlFrame, FileEntry, Frame, PathHash, TransferError,
-    TransferMode, PROTO_VERSION,
+    TransferMode, MAX_DELETE_PAYLOAD_P2P, MAX_LIST_PAYLOAD, PROTO_VERSION,
 };
 
 /// Suffix of the temp file a received file occupies until its hash verifies.
@@ -64,6 +64,10 @@ pub trait Wire {
     /// Next frame from the peer; `Err` when the channel closed or the peer sent
     /// something unparseable.
     fn recv(&mut self) -> impl std::future::Future<Output = Result<Frame>>;
+    /// Largest `Delete` payload to put in one frame on this wire.
+    fn max_delete_payload(&self) -> usize {
+        MAX_LIST_PAYLOAD
+    }
 }
 
 /// Per-direction frame sealing: `[frame index u64 BE][AES-GCM ciphertext]`.
@@ -613,7 +617,9 @@ pub async fn run_sender<W: Wire>(
             "announcing {} stale path(s) to the recipient (it prunes only with --replace-delete)",
             delete_paths.len(),
         ));
-        wire.send(&Frame::Control(ControlFrame::Delete { paths: delete_paths })).await?;
+        for batch in engine.delete_batches(wire.max_delete_payload()) {
+            wire.send(&Frame::Control(batch)).await?;
+        }
     }
     super::log::step("Finishing up…");
     wire.send(&Frame::Control(ControlFrame::Done {
@@ -848,6 +854,11 @@ pub async fn run_receiver<W: Wire>(
     let mut current: Option<PartFile> = None;
     let mut acked = false;
     let mut files_started = 0u64;
+    // Task 315: the identity of every file delivered in this run. The prune never deletes one of
+    // them: on a volume that ignores case or Unicode form a stale spelling leads to the new file.
+    let mut delivered = BTreeSet::new();
+    // And their paths: the guard for a volume whose identities are not stable (see `prune_in`).
+    let mut delivered_paths = BTreeSet::new();
 
     let result: Result<()> = async {
         loop {
@@ -991,7 +1002,9 @@ pub async fn run_receiver<W: Wire>(
                         return Err(e.into());
                     };
                     match commit_part(&engine, part, &hash) {
-                        Ok((rel, bytes, existed)) => {
+                        Ok((rel, bytes, existed, id)) => {
+                            delivered.extend(id);
+                            delivered_paths.insert(rel.clone());
                             summary.files_sent += 1;
                             summary.bytes += bytes;
                             if existed {
@@ -1020,12 +1033,21 @@ pub async fn run_receiver<W: Wire>(
                         "sender announced {} stale path(s)",
                         paths.len()
                     ));
-                    match engine.delete_decision(&paths) {
-                        Ok(DeleteDecision::Prune(list)) => {
+                    // Checked now, carried out at `Done` (the list may be several frames).
+                    if let Err(e) = engine.on_delete(&paths) {
+                        abort(wire, &e.wire_text()).await;
+                        return Err(e.into());
+                    }
+                }
+                Frame::Control(ControlFrame::Done { skipped, .. }) => {
+                    super::log::event("sender's done frame received; sending our summary");
+                    summary.skipped = skipped;
+                    match engine.take_prune() {
+                        Some(DeleteDecision::Prune(list)) => {
                             super::log::step(&format!("Pruning {} stale file(s)…", list.len()));
-                            summary.deleted = prune_in(&root, &list)? as u64;
+                            summary.deleted = prune_in(&root, &list, &delivered, &delivered_paths)? as u64;
                         }
-                        Ok(DeleteDecision::Keep { count, reason }) => {
+                        Some(DeleteDecision::Keep { count, reason }) => {
                             summary.kept = count as u64;
                             match reason {
                                 KeepReason::NotRequested => super::log::step(&format!(
@@ -1037,15 +1059,8 @@ pub async fn run_receiver<W: Wire>(
                                 )),
                             }
                         }
-                        Err(e) => {
-                            abort(wire, &e.wire_text()).await;
-                            return Err(e.into());
-                        }
+                        None => {}
                     }
-                }
-                Frame::Control(ControlFrame::Done { skipped, .. }) => {
-                    super::log::event("sender's done frame received; sending our summary");
-                    summary.skipped = skipped;
                     wire.send(&Frame::Control(ControlFrame::Done {
                         files_sent: summary.files_sent,
                         bytes: summary.bytes,
@@ -1077,6 +1092,10 @@ pub async fn run_receiver<W: Wire>(
     Ok((dest_root.to_path_buf(), summary))
 }
 
+/// A file moved into place: its path, its size, whether it replaced a file, and the identity of the
+/// file as it stands under its final name.
+type Committed = (String, u64, bool, Option<crate::archive::FileId>);
+
 /// Verify a finished part file and atomically move it into place.
 /// `Err((rel, reason))` means the file was discarded and a `FileFail` is due.
 ///
@@ -1096,7 +1115,7 @@ fn commit_part(
     engine: &ReceiverEngine,
     part: PartFile,
     expected_hash: &str,
-) -> std::result::Result<(String, u64, bool), (String, String)> {
+) -> std::result::Result<Committed, (String, String)> {
     let PartFile { rel, parent, part_name, target_name, part: _, id, file, hasher, mode, existed, declared, received } =
         part;
     if received != declared {
@@ -1141,7 +1160,11 @@ fn commit_part(
         remove_own(&parent, &part_name, id);
         return Err((rel, format!("cannot move the file into place: {e}")));
     }
-    Ok((rel, bytes, existed))
+    // Read after the rename, through the held folder: what the final name leads to now. `None`, or
+    // an identity that does not hold, on a volume or platform without stable file ids: the prune
+    // also goes by the delivered path (task 315).
+    let placed = parent.stat(&target_name).ok().and_then(|m| m.id);
+    Ok((rel, bytes, existed, placed))
 }
 
 /// Whether `name` in `parent` is still the file this run created (its `(device, inode)` was
@@ -1275,7 +1298,7 @@ fn with_part_suffix(target: &Path) -> PathBuf {
 #[cfg(test)]
 pub fn prune(root: &Path, paths: &[String]) -> Result<usize> {
     match Dir::open_root(root) {
-        Ok(dir) => prune_in(&dir, paths),
+        Ok(dir) => prune_in(&dir, paths, &BTreeSet::new(), &BTreeSet::new()),
         // Nothing to delete from a root that is not there.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => {
@@ -1289,8 +1312,26 @@ pub fn prune(root: &Path, paths: &[String]) -> Result<usize> {
 /// zip share call). Every path is walked from the handle one name at a time
 /// (a link, or a file where a folder is needed, refuses the path with task 164's message);
 /// no path is looked up again by name, so none is limited by the platform's path length.
-fn prune_in(root: &Dir, paths: &[String]) -> Result<usize> {
+///
+/// Another spelling of a file this run delivered is not deleted and not counted (task 315). Two
+/// guards, either one keeps it:
+/// - the file the name leads to is one of `written`, the identities of the delivered files;
+/// - the name equals a path of `written_paths` but for case, and the folder does not list both
+///   ([`told_apart`]). This one needs no identity: on a volume or platform without stable file ids
+///   (exFAT) each spelling may have its own. Names that differ only in Unicode form are guarded by
+///   the identity alone.
+fn prune_in(
+    root: &Dir,
+    paths: &[String],
+    written: &BTreeSet<crate::archive::FileId>,
+    written_paths: &BTreeSet<String>,
+) -> Result<usize> {
     let mut deleted = 0;
+    let mut folded: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for path in written_paths {
+        folded.entry(fold(path)).or_default().push(path);
+    }
+    let mut listings = Listings::new();
     for rel in paths {
         let path = root.shown().join(rel);
         let (rel_shown, path_shown) = (crate::transfer::engine::escape_name(rel), crate::transfer::engine::escape_path(&path));
@@ -1305,24 +1346,44 @@ fn prune_in(root: &Dir, paths: &[String]) -> Result<usize> {
             super::display::warn(&format!("Not deleting \"{rel_shown}\": {refused}"));
         };
         let names: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
-        // `Ok(Some(link))`: the final name is a link, which is never deleted (task 164).
+        /// What became of one announced name.
+        enum Pruned {
+            Deleted,
+            /// The final name is a link, which is never deleted (task 164).
+            Link(std::path::PathBuf),
+            /// The file the name leads to was just delivered (task 315).
+            JustWritten,
+        }
         let outcome = (|| {
             let (name, folders) = names
                 .split_last()
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
             let parent = root.open_path(folders)?;
             let name = std::ffi::OsStr::new(name);
-            if parent.stat(name)?.kind == safe_dir::Kind::Link {
-                return Ok(Some(parent.shown().join(name)));
+            // Asked before the `stat`: that one, the identity check and the deletion stay together.
+            for other in folded.get(&fold(rel)).into_iter().flatten() {
+                if !told_apart(root, &mut listings, rel, other)? {
+                    return Ok(Pruned::JustWritten);
+                }
             }
-            parent.remove_file(name).map(|()| None)
+            let meta = parent.stat(name)?;
+            if meta.kind == safe_dir::Kind::Link {
+                return Ok(Pruned::Link(parent.shown().join(name)));
+            }
+            if meta.id.is_some_and(|id| written.contains(&id)) {
+                return Ok(Pruned::JustWritten);
+            }
+            parent.remove_file(name).map(|()| Pruned::Deleted)
         })();
         match outcome {
-            Ok(None) => {
+            Ok(Pruned::Deleted) => {
                 super::log::event(&format!("deleted {rel_shown}"));
                 deleted += 1;
             }
-            Ok(Some(link)) => warn_refused(&link, true),
+            Ok(Pruned::Link(link)) => warn_refused(&link, true),
+            Ok(Pruned::JustWritten) => super::log::event(&format!(
+                "not deleting {rel_shown}: it is the file just received, under another spelling"
+            )),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => match safe_dir::refusal(&e) {
                 Some(r) => warn_refused(&r.path, r.link),
@@ -1331,6 +1392,37 @@ fn prune_in(root: &Dir, paths: &[String]) -> Result<usize> {
         }
     }
     Ok(deleted)
+}
+
+/// A path as a volume that ignores case compares it: by upper case (`ſ` and `s` are one letter
+/// there). A fold that matches too much does no harm: the folder listing decides.
+fn fold(path: &str) -> String {
+    path.to_uppercase().to_lowercase()
+}
+
+/// The names of the folders [`told_apart`] asked about, the last one at each depth: the paths come
+/// sorted, so a folder is listed once, not once for every name in it. A listing may be older than
+/// the deletions this prune made itself, which is sound: two spellings listed once are two files.
+type Listings = BTreeMap<usize, (String, BTreeSet<std::ffi::OsString>)>;
+
+/// Whether the folder lists both spellings where `a` and `b` (equal but for case) differ: two files.
+fn told_apart(root: &Dir, listings: &mut Listings, a: &str, b: &str) -> std::io::Result<bool> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    for (depth, (x, y)) in a.iter().zip(&b).enumerate() {
+        if x == y {
+            continue;
+        }
+        let folder = a[..depth].join("/");
+        if !matches!(listings.get(&depth), Some((have, _)) if *have == folder) {
+            let names = root.open_path(&a[..depth])?.list()?.into_iter().collect();
+            listings.insert(depth, (folder.clone(), names));
+        }
+        let listed = |name: &str| listings.get(&depth).is_some_and(|(_, names)| names.contains(std::ffi::OsStr::new(name)));
+        if listed(x) && listed(y) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Every file below the held folder `dir` with its hash and `(device, inode)`, in path
@@ -1468,7 +1560,8 @@ fn hash_open_file(file: File, shown: &Path) -> Result<String> {
 ///
 /// A file the archive just delivered is never pruned, even when its name on disk
 /// is not the delivered spelling (a case-only rename on a case-insensitive file
-/// system): `kept_ids` holds the `(device, inode)` of every written file (task 159).
+/// system): `kept_ids` holds the `(device, inode)` of every written file (task 159), and `kept`
+/// their paths, for a volume without stable ids (task 315).
 ///
 /// Task 170: the destination is held open (`root`, the handle `extract` returns), so its
 /// name is never looked up again and the scan and every removal go through that handle.
@@ -1483,7 +1576,7 @@ pub fn prune_extras_in(
         .filter(|(_, id)| !id.is_some_and(|id| kept_ids.contains(&id)))
         .map(|(p, _)| p.path)
         .collect();
-    prune_in(root, &extras)
+    prune_in(root, &extras, kept_ids, kept)
 }
 
 /// [`prune_extras_in`] for a destination given by path (tests): it is opened once, without
@@ -1634,6 +1727,9 @@ pub struct SenderWire<'a> {
 }
 
 impl Wire for SenderWire<'_> {
+    fn max_delete_payload(&self) -> usize {
+        MAX_DELETE_PAYLOAD_P2P
+    }
     async fn send(&mut self, frame: &Frame) -> Result<()> {
         // Core's word is looked at before each frame, so a long file stops within a chunk.
         self.core.check()?;
@@ -1711,6 +1807,7 @@ impl Wire for ReceiverWire<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::prune_fixture::{prune_over, DeleteTap};
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -3313,11 +3410,18 @@ mod tests {
     impl Hand {
         /// Hello for the folder `proj`, an empty manifest.
         async fn start(out: &Path, opts: SyncOptions) -> Hand {
+            Hand::start_listing(out, opts, &[]).await
+        }
+
+        /// [`Hand::start`] with a manifest that lists `listed` (sizes and hashes play no part on
+        /// the receiver).
+        async fn start_listing(out: &Path, opts: SyncOptions, listed: &[&str]) -> Hand {
+            let files = listed.iter().map(|p| FileEntry { path: p.to_string(), size: 0, mode: 0o644, hash: String::new() }).collect();
             let (mut a, mut b) = loopback_pair();
             let out = out.to_path_buf();
             let recv = tokio::spawn(async move { run_receiver(&mut b, &out, opts).await });
             a.send(&Frame::Control(hello_frame(TransferMode::Sync, Some("proj".into())))).await.unwrap();
-            a.send(&Frame::Control(ControlFrame::Manifest { files: vec![], more: false })).await.unwrap();
+            a.send(&Frame::Control(ControlFrame::Manifest { files, more: false })).await.unwrap();
             let mut started = Vec::new();
             while let Ok(frame) = a.recv().await {
                 let stop = matches!(frame, Frame::Control(ControlFrame::Abort { .. } | ControlFrame::ManifestAck { .. }));
@@ -3366,6 +3470,16 @@ mod tests {
                 .await
                 .expect("the receiver should have ended with an error of its own")
                 .unwrap()
+        }
+
+        /// The sender's `Done`: the `deleted` of the receiver's own `Done`, and its summary.
+        async fn finish_counting(mut self) -> (u64, SyncSummary) {
+            let done = ControlFrame::Done { files_sent: 0, bytes: 0, deleted: 0, skipped: 0 };
+            self.a.send(&Frame::Control(done)).await.unwrap();
+            let Frame::Control(ControlFrame::Done { deleted, .. }) = self.a.recv().await.unwrap() else {
+                panic!("the receiver answers Done with its own");
+            };
+            (deleted, self.recv.await.unwrap().unwrap().1)
         }
 
         /// The sender's `Done`, and what `run_receiver` returned.
@@ -4737,5 +4851,671 @@ mod tests {
         // The helpers are where the mapping lives: the receiver's maps, the sender's does not.
         assert_eq!(production.matches(".unseal(data).map_err(unseal_failure)?").count(), 1);
         assert_eq!(production.matches("decode_message(&unsealer.unseal(data)?)").count(), 1);
+    }
+
+    // ── task 313: the prune list in several frames ────────────────────────
+
+    /// 2,000 stale files with 200-character names under `out/proj`; the source holds one file, or
+    /// nothing. Returns both summaries, the `Delete` frame sizes, what was printed and how many
+    /// stale files are left.
+    async fn prune_2000(replace_delete: bool, empty_source: bool) -> (SyncSummary, SyncSummary, Vec<usize>, Vec<String>, usize) {
+        let _mode = crate::commands::log::hold_normal_mode();
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, out) = (tmp.path().join("proj"), tmp.path().join("out"));
+        fs::create_dir_all(&src).unwrap();
+        if !empty_source {
+            write(&src.join("a.txt"), b"alpha");
+        }
+        let root = out.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..2000 {
+            fs::write(root.join(format!("{i:05}{}", "s".repeat(195))), b"old").unwrap();
+        }
+        let (a, mut b) = loopback_pair();
+        let mut a = DeleteTap { inner: a, deletes: Vec::new() };
+        let (files, _) = scan_source(&src, &[]).unwrap();
+        let _ = (crate::commands::log::take_captured(), crate::commands::display::take_captured());
+        let opts = SyncOptions { replace_delete, confirm_all: false };
+        // Bounded: a side that gives up leaves the other waiting on its wire.
+        let both = async { tokio::join!(run_sender(&mut a, &src, files, 16 * 1024), run_receiver(&mut b, &out, opts)) };
+        let (s, r) = tokio::time::timeout(std::time::Duration::from_secs(120), both).await.expect("the sync ends");
+        // Steps are logged, warnings are displayed.
+        let shown = [crate::commands::log::take_captured(), crate::commands::display::take_captured()].concat();
+        let left = fs::read_dir(&root).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "a.txt").count();
+        (s.unwrap(), r.unwrap().1, a.deletes, shown, left)
+    }
+
+    fn lines_with(shown: &[String], text: &str) -> usize {
+        shown.iter().filter(|l| l.contains(text)).count()
+    }
+
+    fn assert_several_frames_within_the_limit(deletes: &[usize]) {
+        assert!(deletes.len() > 1, "one frame of {deletes:?}");
+        assert!(deletes.iter().all(|n| *n <= crate::transfer::protocol::MAX_LIST_PAYLOAD), "{deletes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_long_prune_list_goes_in_several_frames_and_is_carried_out_in_full() {
+        let (s, r, deletes, shown, left) = prune_2000(true, false).await;
+        assert_several_frames_within_the_limit(&deletes);
+        assert_eq!((left, s.deleted, r.deleted, s.kept, r.kept), (0, 2000, 2000, 0, 0));
+        assert_eq!(lines_with(&shown, "Pruning 2000 stale file(s)"), 1, "said once, with the total");
+        assert_eq!(lines_with(&shown, "Pruning "), 1);
+    }
+
+    #[tokio::test]
+    async fn a_long_prune_list_without_replace_delete_keeps_every_file_and_says_so_once() {
+        let (s, r, deletes, shown, left) = prune_2000(false, false).await;
+        assert_several_frames_within_the_limit(&deletes);
+        assert_eq!((left, s.deleted, r.deleted, s.kept, r.kept), (2000, 0, 0, 2000, 2000));
+        assert_eq!(lines_with(&shown, "2000 stale file(s) kept"), 1);
+        assert_eq!(lines_with(&shown, "stale file(s) kept"), 1);
+    }
+
+    #[tokio::test]
+    async fn the_empty_source_guard_holds_over_every_frame_of_a_long_prune_list() {
+        let (s, r, deletes, shown, left) = prune_2000(true, true).await;
+        assert_several_frames_within_the_limit(&deletes);
+        assert_eq!((left, s.deleted, r.deleted, r.kept), (2000, 0, 0, 2000));
+        assert_eq!(lines_with(&shown, "Refusing to delete 2000 file(s)"), 1);
+        assert_eq!(lines_with(&shown, "Refusing to delete"), 1);
+    }
+
+    /// A destination `out/proj` holding `k1.txt`, `k2.txt` and `k3.txt`, and the receiver for it.
+    #[cfg(unix)]
+    async fn hand_with_three(opts: SyncOptions) -> (tempfile::TempDir, PathBuf, Hand) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("out/proj");
+        for name in ["k1.txt", "k2.txt", "k3.txt"] {
+            write(&root.join(name), b"keep");
+        }
+        let hand = Hand::start(&tmp.path().join("out"), opts).await;
+        (tmp, root, hand)
+    }
+
+    #[cfg(unix)]
+    const PRUNE: SyncOptions = SyncOptions { replace_delete: true, confirm_all: true };
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_escaping_path_in_the_second_delete_frame_leaves_the_first_frame_unapplied() {
+        let (_tmp, root, mut hand) = hand_with_three(PRUNE).await;
+        hand.delete(&["k1.txt"]).await;
+        hand.delete(&["k2.txt", "../escape"]).await;
+        let err = hand.ended().await.unwrap_err();
+        assert!(err.to_string().contains("unsafe path"), "{err}");
+        assert_eq!(tree_of(&root).len(), 3, "nothing was pruned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_that_ends_after_a_delete_and_before_done_deletes_nothing() {
+        let (_tmp, root, mut hand) = hand_with_three(PRUNE).await;
+        hand.delete(&["k1.txt", "k2.txt"]).await;
+        let Hand { a, recv, .. } = hand;
+        drop(a);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(30), recv).await.unwrap().unwrap().unwrap_err();
+        assert!(err.to_string().contains("loopback closed"), "{err}");
+        assert_eq!(tree_of(&root).len(), 3, "nothing was pruned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abort_from_the_sender_after_a_delete_deletes_nothing() {
+        let (_tmp, root, mut hand) = hand_with_three(PRUNE).await;
+        hand.delete(&["k1.txt", "k2.txt"]).await;
+        hand.a.send(&Frame::Control(ControlFrame::Abort { reason: "stopped".into() })).await.unwrap();
+        let err = hand.ended().await.unwrap_err();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        assert_eq!(tree_of(&root).len(), 3, "nothing was pruned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_frames_add_up_each_listed_path_counts_once_and_others_are_never_deleted() {
+        let _mode = crate::commands::log::hold_normal_mode();
+        let (_tmp, root, mut hand) = hand_with_three(PRUNE).await;
+        // A file written in this run is not one the receiver listed.
+        assert!(is_ok_frame(&hand.file("new.txt", b"new").await));
+        let _ = crate::commands::log::take_captured();
+        hand.delete(&["k1.txt", "k2.txt"]).await;
+        hand.delete(&["k2.txt", "new.txt", "ghost.txt"]).await;
+        let (_, summary) = hand.finish().await.unwrap();
+        assert_eq!((summary.deleted, summary.kept), (2, 0));
+        assert!(root.join("new.txt").exists() && root.join("k3.txt").exists());
+        assert!(!root.join("k1.txt").exists() && !root.join("k2.txt").exists());
+        let shown = crate::commands::log::take_captured();
+        assert_eq!(lines_with(&shown, "Pruning 2 stale file(s)"), 1, "{shown:?}");
+        assert_eq!(lines_with(&shown, "Pruning "), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kept_counts_add_up_over_delete_frames_and_a_repeated_path_counts_once() {
+        let _mode = crate::commands::log::hold_normal_mode();
+        let (_tmp, root, mut hand) = hand_with_three(SyncOptions::default()).await;
+        let _ = crate::commands::log::take_captured();
+        hand.delete(&["k1.txt", "k2.txt"]).await;
+        hand.delete(&["k2.txt", "k3.txt"]).await;
+        hand.delete(&["k1.txt"]).await;
+        let (_, summary) = hand.finish().await.unwrap();
+        assert_eq!((summary.deleted, summary.kept), (0, 3));
+        assert_eq!(tree_of(&root).len(), 3);
+        let shown = crate::commands::log::take_captured();
+        assert_eq!(lines_with(&shown, "3 stale file(s) kept"), 1, "{shown:?}");
+        assert_eq!(lines_with(&shown, "stale file(s) kept"), 1);
+    }
+
+    /// `Delete [k1, k2]` and then the file `k1`, and the same the other way round: the file the
+    /// sender just delivered stays, and only `k2` is pruned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_written_in_this_run_is_never_pruned_whichever_frame_comes_first() {
+        for delete_first in [true, false] {
+            let (_tmp, root, mut hand) = hand_with_three(PRUNE).await;
+            if delete_first {
+                hand.delete(&["k1.txt", "k2.txt"]).await;
+            }
+            assert!(is_ok_frame(&hand.file("k1.txt", b"new").await));
+            if !delete_first {
+                hand.delete(&["k1.txt", "k2.txt"]).await;
+            }
+            let (_, summary) = hand.finish().await.unwrap();
+            assert_eq!(fs::read(root.join("k1.txt")).ok().as_deref(), Some(&b"new"[..]), "delete first: {delete_first}");
+            assert!(!root.join("k2.txt").exists());
+            assert_eq!(summary.deleted, 1, "delete first: {delete_first}");
+        }
+    }
+
+    // ── task 313: the real data channel ───────────────────────────────────
+
+    /// 600 source files with 200-character names (300 already at the destination) and 700 stale
+    /// ones: all three lists are far past one frame, the prune list past one message. Over a real `--sync --p2p` pair on this
+    /// machine it completes, the trees match, every message fits a peer that names no limit, and
+    /// no name, of any batch, is readable on the channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_p2p_sync_with_lists_past_one_message_completes_and_shows_no_name_on_the_channel() {
+        use crate::fake_core::{joined, start, Script};
+        use crate::webrtc::dc_tap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, out) = (tmp.path().join("proj"), tmp.path().join("out"));
+        let root = out.join("proj");
+        let name = |tag: &str, i: usize| format!("{tag}-{i:04}-{}", "n".repeat(188));
+        for i in 0..600 {
+            let body = format!("body {i}");
+            write(&src.join(name("CANARY", i)), body.as_bytes());
+            if i < 300 {
+                write(&root.join(name("CANARY", i)), body.as_bytes());
+            }
+        }
+        // Over 131,043 bytes of stale names, so the prune list cannot go in one message.
+        for i in 0..700 {
+            write(&root.join(name("STALE", i)), b"old");
+        }
+
+        let core = start("k7m9xq", Script::new(|_| vec![joined()]).with_relay()).await;
+        let (mut sender_log, mut recipient_log) = (|_: &str| {}, |_: &str| {});
+        dc_tap::start();
+        let sender = crate::commands::share::run(src.to_str().unwrap(), "secret", "p2p", "sync", Some(core.url.clone()), None, true, false, &mut sender_log);
+        let recipient = async {
+            while core.created.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let opts = crate::commands::get::ExtractOpts { no_extract: false, replace_delete: true, yes: false };
+            let dest = Some(out.to_str().unwrap().to_owned());
+            crate::commands::get::run("k7m-9xq", Some("secret".to_owned()), &mut String::new, dest, Some(core.url.clone()), false, opts, &mut recipient_log).await
+        };
+        let (sent, got) = tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(sender, recipient) })
+            .await
+            .expect("the sync must finish: a hang is the failure");
+        sent.expect("the sender finishes");
+        got.expect("the recipient finishes");
+        let frames = dc_tap::take();
+
+        assert_eq!(scan_dest(&root).unwrap(), scan_dest(&src).unwrap(), "the trees match");
+        assert!(frames.iter().filter(|(binary, _)| *binary).count() > 1000, "the tap saw the run");
+        // The one message past 65,536 bytes is the full `Delete` frame; the rest of the prune list
+        // and every other message fit a peer that names no limit.
+        let long: Vec<usize> = frames.iter().map(|(_, bytes)| bytes.len()).filter(|n| *n > 65_536).collect();
+        assert!(matches!(long[..], [n] if n > 130_000 && n <= 131_072), "{long:?}");
+        for (_, bytes) in &frames {
+            for needle in [&b"CANARY-"[..], &b"STALE-"[..], &b"nnnnnnnnnnnn"[..]] {
+                assert!(!crate::crypto::contains_bytes(bytes, needle), "a name is readable on the channel");
+            }
+        }
+    }
+
+    // ── task 313, fix pass 1: a prune list that fits one message stays one frame ──
+
+    /// Through the real `SenderWire` over a real channel: a list of exactly the channel's limit is
+    /// one `Delete` frame and one message of 131,072 bytes; one byte more is two. Both finish.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prune_list_that_fits_one_message_of_the_channel_is_one_frame_and_one_byte_more_is_two() {
+        const PW: &str = "a password of its own";
+        const LIMIT: usize = crate::transfer::protocol::MAX_DELETE_PAYLOAD_P2P;
+        assert_eq!(LIMIT, 131_043);
+        for (extra, frames) in [(0, 1), (1, 2)] {
+            let (mut sender, mut receiver, mut s_seal, mut r_seal) = open_pair().await;
+            let (s_meta, r_meta) = (s_seal.metadata(), r_seal.metadata());
+            let (s_open, r_open) = (s_seal.unsealer_for(&r_meta, PW).unwrap(), r_seal.unsealer_for(&s_meta, PW).unwrap());
+            let (_tx_s, mut sender_words) = unbounded_channel::<String>();
+            let (_tx_r, mut recipient_words) = unbounded_channel::<String>();
+            let mut on_data = || {};
+            let s_wire = SenderWire { peer: &mut sender, sealer: s_seal, unsealer: s_open, core: CoreWatch::new(&mut sender_words) };
+            let r_wire = ReceiverWire { peer: &mut receiver, sealer: r_seal, unsealer: r_open, on_data: &mut on_data, core: CoreWatch::new(&mut recipient_words) };
+            crate::webrtc::dc_tap::start();
+            let deletes = prune_over(s_wire, r_wire, LIMIT + extra).await;
+            let largest = crate::webrtc::dc_tap::take().iter().map(|(_, bytes)| bytes.len()).max().unwrap();
+            assert_eq!(deletes.len(), frames, "{deletes:?}");
+            if extra == 0 {
+                assert_eq!((deletes[0], largest), (LIMIT, 131_072));
+            }
+            assert!(largest <= 131_072, "{largest}");
+        }
+    }
+
+    // ── task 315: `--replace-delete` never deletes the file it just wrote ──────────
+    //
+    // On a volume that ignores case (macOS, Windows) `readme.txt` and `Readme.txt` are one file.
+    // On a volume that tells them apart a test makes the same situation with a hard link, after
+    // the delivery; `ignores_case` asks the volume which of the two it is.
+
+    const MIRROR: SyncOptions = SyncOptions { replace_delete: true, confirm_all: false };
+
+    /// Whether the volume of `dir` takes two spellings of a name for one (asked, not assumed).
+    fn ignores_case(dir: &Path) -> bool {
+        fs::write(dir.join("CaseProbe"), b"x").unwrap();
+        let same = dir.join("caseprobe").exists();
+        fs::remove_file(dir.join("CaseProbe")).unwrap();
+        same
+    }
+
+    /// After `delivered` arrived: `old`, the same name in another spelling, leads to the same file.
+    #[cfg(unix)]
+    fn one_file_under_both_spellings(root: &Path, delivered: &str, old: &str) {
+        if !ignores_case(root) {
+            fs::remove_file(root.join(old)).unwrap();
+            fs::hard_link(root.join(delivered), root.join(old)).unwrap();
+        }
+    }
+
+    /// The destination holds `old` (and each of `stale`); `new` is delivered, then `old` and
+    /// `stale` are announced. Returns the root, the receiver's `Done` count and its summary.
+    #[cfg(unix)]
+    async fn renamed_in_case(old: &str, new: &str, stale: &[&str]) -> (tempfile::TempDir, PathBuf, u64, SyncSummary) {
+        let (tmp, out, root, _outside) = receive_world();
+        write(&root.join(old), b"old content");
+        for name in stale {
+            write(&root.join(name), b"stale");
+        }
+        let mut hand = Hand::start_listing(&out, MIRROR, &[new]).await;
+        let reply = hand.file(new, b"new content").await;
+        assert!(is_ok_frame(&reply), "{reply:?}");
+        one_file_under_both_spellings(&root, new, old);
+        hand.delete(&[&[old][..], stale].concat()).await;
+        let (said, summary) = hand.finish_counting().await;
+        (tmp, root, said, summary)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_renamed_only_in_case_is_not_deleted_as_its_old_spelling() {
+        let (_tmp, root, said, summary) = renamed_in_case("readme.txt", "Readme.txt", &[]).await;
+        assert_eq!((said, summary.deleted, summary.kept), (0, 0, 0));
+        assert_eq!(fs::read(root.join("Readme.txt")).unwrap(), b"new content");
+        assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"new content", "the kept name still leads to it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_in_a_folder_renamed_only_in_case_is_not_deleted() {
+        let (_tmp, root, said, summary) = renamed_in_case("docs/a.txt", "Docs/a.txt", &[]).await;
+        assert_eq!((said, summary.deleted), (0, 0));
+        assert_eq!(fs::read(root.join("Docs/a.txt")).unwrap(), b"new content");
+        assert_eq!(fs::read(root.join("docs/a.txt")).unwrap(), b"new content");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_real_stale_file_after_the_kept_name_is_still_deleted_and_counted() {
+        // `stale.txt` sorts after `readme.txt`: the prune goes on past the name it keeps.
+        let (_tmp, root, said, summary) = renamed_in_case("readme.txt", "Readme.txt", &["stale.txt"]).await;
+        assert_eq!((said, summary.deleted), (1, 1));
+        assert!(!root.join("stale.txt").exists());
+        assert_eq!(fs::read(root.join("Readme.txt")).unwrap(), b"new content");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stale_hard_link_to_an_unchanged_file_is_still_deleted() {
+        let (_tmp, out, root, _outside) = receive_world();
+        write(&root.join("same.txt"), b"unchanged");
+        fs::hard_link(root.join("same.txt"), root.join("stale-link.txt")).unwrap();
+        let mut hand = Hand::start_listing(&out, MIRROR, &["same.txt", "other.txt"]).await;
+        assert!(is_ok_frame(&hand.file("other.txt", b"new").await));
+        hand.delete(&["stale-link.txt"]).await;
+        let (said, summary) = hand.finish_counting().await;
+        assert_eq!((said, summary.deleted), (1, 1), "only files delivered in this run are protected");
+        assert!(!root.join("stale-link.txt").exists());
+        assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"unchanged");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rejected_file_protects_nothing() {
+        let (_tmp, out, root, _outside) = receive_world();
+        write(&root.join("readme.txt"), b"old content");
+        // One file under both spellings from the start, so the rejected name leads to the old one.
+        if !ignores_case(&root) {
+            fs::hard_link(root.join("readme.txt"), root.join("Readme.txt")).unwrap();
+        }
+        let mut hand = Hand::start_listing(&out, MIRROR, &["Readme.txt"]).await;
+        let reply = hand.file_hashed("Readme.txt", b"new content", Some("not the hash")).await;
+        assert!(matches!(reply, Frame::Control(ControlFrame::FileFail { .. })), "{reply:?}");
+        hand.delete(&["readme.txt"]).await;
+        let (said, summary) = hand.finish_counting().await;
+        assert_eq!((said, summary.deleted), (1, 1), "today's rule: an announced, listed path is deleted");
+        assert!(!root.join("readme.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_whole_sync_of_a_case_only_rename_ends_with_one_file_holding_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("proj");
+        let out = tmp.path().join("out");
+        let root = sync_root_is(&out, &src);
+        write(&src.join("Readme.txt"), b"new content");
+        write(&root.join("readme.txt"), b"old content");
+        let insensitive = ignores_case(tmp.path());
+
+        let (s, r, _, _) = sync_once(&src, &out, MIRROR).await.unwrap();
+        let deleted = u64::from(!insensitive);
+        assert_eq!((r.deleted, s.deleted), (deleted, deleted), "only a distinct old file is deleted");
+        // The sender counts what it announced and the receiver did not delete.
+        assert_eq!((r.kept, s.kept), (0, 1 - deleted));
+        let names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(fs::read(root.join(&names[0])).unwrap(), b"new content");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_kept_name_is_said_once_in_verbose_output_and_shown_escaped() {
+        let _ = printed_events();
+        let (_tmp, _root, said, _) = renamed_in_case("re\u{202e}adme.txt", "Re\u{202e}adme.txt", &["stale.txt"]).await;
+        assert_eq!(said, 1);
+        let text = printed_events();
+        assert_eq!(text.matches("not deleting ").count(), 1, "{text}");
+        assert!(text.contains("not deleting re\\u{202e}adme.txt: it is the file just received, under another spelling"), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains("deleted re"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_zip_prune_checks_the_identity_again_at_the_deletion() {
+        // The stale name is given to a written file between the scan and the deletion.
+        let (_tmp, _out, root, _outside) = receive_world();
+        write(&root.join("new.txt"), b"written");
+        write(&root.join("stale.txt"), b"stale");
+        let ids: BTreeSet<_> = [crate::archive::file_id(&fs::File::open(root.join("new.txt")).unwrap()).unwrap()].into();
+        let kept: BTreeSet<String> = ["new.txt".to_string()].into();
+        let (from, to) = (root.join("new.txt"), root.join("stale.txt"));
+        let at = to.clone();
+        let mut stats = 0;
+        // The first `stat` of the name is the scan's, the second the deletion's.
+        let _hook = crate::safe_dir::on_race(move |op, shown| {
+            if op == "stat" && shown == at {
+                stats += 1;
+                if stats == 2 {
+                    fs::remove_file(&to).unwrap();
+                    fs::hard_link(&from, &to).unwrap();
+                }
+            }
+            Ok(())
+        });
+        let dir = Dir::open_root(&root).unwrap();
+        assert_eq!(prune_extras_in(&dir, &kept, &ids).unwrap(), 0);
+        assert_eq!(fs::read(root.join("stale.txt")).unwrap(), b"written");
+    }
+
+    // ── task 315 fix pass 1: a volume without stable file ids (exFAT) ──────────
+    //
+    // There each spelling of a name may have its own identity, so the guard asks the folder too:
+    // two files are two entries in the listing. Each test asks the volume whether two spellings
+    // are one file, so it is right on any of them.
+
+    /// Whether the volume takes `a` and `b` for one file (asked in a scratch folder under `dir`).
+    fn one_file(dir: &Path, a: &str, b: &str) -> bool {
+        let probe = dir.join("spelling-probe");
+        fs::create_dir(&probe).unwrap();
+        fs::write(probe.join(a), b"x").unwrap();
+        let same = probe.join(b).exists();
+        fs::remove_dir_all(&probe).unwrap();
+        same
+    }
+
+    /// The `--zip` prune of `root` with `delivered` kept and no identity to go by: every other
+    /// file is announced. Returns how many it deleted.
+    #[cfg(unix)]
+    fn prune_without_ids(root: &Path, delivered: &[&str]) -> usize {
+        let kept = delivered.iter().map(|p| p.to_string()).collect();
+        prune_extras_in(&Dir::open_root(root).unwrap(), &kept, &BTreeSet::new()).unwrap()
+    }
+
+    /// The folder holds `old` alone and `new` was delivered: `old` is kept and said. Then, where
+    /// the volume tells them apart and holds both, only `old` goes.
+    #[cfg(unix)]
+    fn kept_alone_and_deleted_beside(old: &str, new: &str) {
+        let (_tmp, _out, root, _outside) = receive_world();
+        write(&root.join(old), b"old");
+        let _ = printed_events();
+        assert_eq!(prune_without_ids(&root, &[new]), 0, "{old}: one file under this name");
+        let text = printed_events();
+        assert!(text.contains(&format!("not deleting {old}: it is the file just received, under another spelling")), "{text}");
+        assert_eq!(fs::read(root.join(old)).unwrap(), b"old");
+        let top = |p: &str| p.split('/').next().unwrap().to_string();
+        if !one_file(&root, &top(old), &top(new)) {
+            write(&root.join(new), b"new");
+            assert_eq!(prune_without_ids(&root, &[new]), 1, "{old}: two files");
+            assert!(!root.join(old).exists(), "{old}");
+            assert_eq!(fs::read(root.join(new)).unwrap(), b"new");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_the_folder_lists_once_is_kept_and_a_second_file_beside_it_is_deleted() {
+        kept_alone_and_deleted_beside("readme.txt", "Readme.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_renamed_in_case_is_compared_where_the_names_differ() {
+        kept_alone_and_deleted_beside("docs/a.txt", "Docs/a.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn letters_outside_ascii_are_compared_as_volumes_do_by_upper_case() {
+        kept_alone_and_deleted_beside("đọc.txt", "Đọc.txt");
+        // `ſ` (U+017F) and `s` share one upper case and have two lower cases.
+        kept_alone_and_deleted_beside("\u{17f}et.txt", "set.txt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delivered_file_whose_old_spelling_has_another_identity_is_not_deleted() {
+        let (_tmp, out, root, _outside) = receive_world();
+        write(&root.join("readme.txt"), b"old content");
+        let mut hand = Hand::start_listing(&out, MIRROR, &["Readme.txt"]).await;
+        assert!(is_ok_frame(&hand.file("Readme.txt", b"new content").await));
+        // As on exFAT: the folder holds the old spelling, and its identity is not the one that
+        // was read at delivery.
+        write(&root.join("spare"), b"new content");
+        if !ignores_case(&root) {
+            fs::remove_file(root.join("Readme.txt")).unwrap();
+        }
+        fs::remove_file(root.join("readme.txt")).unwrap();
+        fs::rename(root.join("spare"), root.join("readme.txt")).unwrap();
+        hand.delete(&["readme.txt"]).await;
+        let (said, summary) = hand.finish_counting().await;
+        assert_eq!((said, summary.deleted), (0, 0));
+        assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"new content");
+    }
+
+    /// Counts the listings of each of `folders` while the value lives.
+    #[cfg(unix)]
+    fn count_lists(folders: &[PathBuf]) -> (crate::safe_dir::RaceGuard, std::rc::Rc<std::cell::RefCell<Vec<usize>>>) {
+        let counts = std::rc::Rc::new(std::cell::RefCell::new(vec![0; folders.len()]));
+        let (seen, folders) = (counts.clone(), folders.to_vec());
+        let guard = crate::safe_dir::on_race(move |op, shown| {
+            if let Some(at) = folders.iter().position(|f| op == "list" && shown == f) {
+                seen.borrow_mut()[at] += 1;
+            }
+            Ok(())
+        });
+        (guard, counts)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_names_renamed_in_one_folder_do_not_list_it_again_for_every_name() {
+        let (_tmp, _out, root, _outside) = receive_world();
+        let new: Vec<String> = (0..300).map(|i| format!("sub/p{i:03}.jpg")).collect();
+        let telling = !one_file(&root, "a.JPG", "a.jpg");
+        for name in &new {
+            write(&root.join(name.replace(".jpg", ".JPG")), b"old");
+            if telling {
+                write(&root.join(name), b"new");
+            }
+        }
+        let (_hook, lists) = count_lists(&[root.join("sub")]);
+        let deleted = prune_without_ids(&root, &new.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(deleted, if telling { 300 } else { 0 });
+        // One listing by the scan, one by the prune.
+        assert!(lists.borrow()[0] <= 2, "{:?}", lists.borrow());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_and_its_names_both_renamed_are_each_listed_once() {
+        // The names differ at two levels, so the two folders are asked about in turn.
+        let (_tmp, _out, root, _outside) = receive_world();
+        let new: Vec<String> = (0..20).map(|i| format!("Docs/p{i:02}.jpg")).collect();
+        for i in 0..20 {
+            write(&root.join(format!("docs/p{i:02}.JPG")), b"old");
+        }
+        let (_hook, lists) = count_lists(&[root.clone(), root.join("docs")]);
+        assert_eq!(prune_without_ids(&root, &new.iter().map(String::as_str).collect::<Vec<_>>()), 0);
+        assert!(lists.borrow().iter().all(|n| *n <= 2), "{:?}", lists.borrow());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_kept_for_one_folder_is_not_used_for_the_next() {
+        let (_tmp, _out, root, _outside) = receive_world();
+        if one_file(&root, "p.txt", "P.txt") {
+            return; // Two spellings cannot lie side by side here.
+        }
+        // `a` holds both spellings; `b` holds only the old one.
+        for f in ["a/p.txt", "a/P.txt", "b/p.txt"] {
+            write(&root.join(f), b"x");
+        }
+        assert_eq!(prune_without_ids(&root, &["a/P.txt", "b/P.txt"]), 1);
+        assert!(!root.join("a/p.txt").exists());
+        assert!(root.join("b/p.txt").exists(), "the only file of its name in b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_that_fails_deletes_nothing_and_says_so() {
+        let (_tmp, _out, root, _outside) = receive_world();
+        write(&root.join("readme.txt"), b"old");
+        let at = root.clone();
+        let mut lists = 0;
+        // The first listing of the root is the scan's, the second the prune's.
+        let _hook = crate::safe_dir::on_race(move |op, shown| {
+            if op == "list" && shown == at {
+                lists += 1;
+                if lists == 2 {
+                    return Err(std::io::Error::other("injected"));
+                }
+            }
+            Ok(())
+        });
+        let _ = crate::commands::display::take_captured();
+        assert_eq!(prune_without_ids(&root, &["Readme.txt"]), 0);
+        let shown = crate::commands::display::take_captured().join("\n");
+        assert!(shown.contains(&format!("Cannot delete \"{}\": injected", root.join("readme.txt").display())), "{shown}");
+        assert!(root.join("readme.txt").exists());
+    }
+}
+
+/// What the prune boundary tests of both wires share.
+#[cfg(test)]
+pub(crate) mod prune_fixture {
+    use super::*;
+
+    /// A wire that notes the encoded payload size of every `Delete` frame it sends.
+    pub(crate) struct DeleteTap<W> {
+        pub inner: W,
+        pub deletes: Vec<usize>,
+    }
+
+    impl<W: Wire> Wire for DeleteTap<W> {
+        async fn send(&mut self, frame: &Frame) -> Result<()> {
+            if let Frame::Control(ControlFrame::Delete { .. }) = frame {
+                self.deletes.push(encode_frame(frame)?.len() - crate::transfer::protocol::FRAME_HEADER_LEN);
+            }
+            self.inner.send(frame).await
+        }
+        async fn recv(&mut self) -> Result<Frame> {
+            self.inner.recv().await
+        }
+        fn max_delete_payload(&self) -> usize {
+            self.inner.max_delete_payload()
+        }
+    }
+
+    /// File names (200 to 255 bytes, sorted) whose one `Delete` frame has a payload of `len` bytes.
+    fn names_filling_a_delete(len: usize) -> Vec<String> {
+        let envelope = serde_json::to_vec(&ControlFrame::Delete { paths: Vec::new() }).unwrap().len();
+        // Each name costs itself, two quotes and a comma; the first has no comma.
+        let room = len - envelope + 1;
+        let (count, mut spare) = (room / 203, room % 203);
+        (0..count)
+            .map(|i| {
+                let extra = spare.min(55);
+                spare -= extra;
+                format!("{i:05}{}", "s".repeat(195 + extra))
+            })
+            .collect()
+    }
+
+    /// Sync a one-file source over these two wires, with `--replace-delete`, onto a destination whose
+    /// stale names make a prune list of `payload` bytes. Every stale file must be gone and both sides
+    /// must count them all. Returns the `Delete` payload sizes.
+    pub(crate) async fn prune_over(sender: impl Wire, mut receiver: impl Wire, payload: usize) -> Vec<usize> {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, out) = (tmp.path().join("proj"), tmp.path().join("out"));
+        let root = out.join("proj");
+        for dir in [&src, &root] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let names = names_filling_a_delete(payload);
+        for name in &names {
+            fs::write(root.join(name), b"old").unwrap();
+        }
+        let mut sender = DeleteTap { inner: sender, deletes: Vec::new() };
+        let (files, _) = scan_source(&src, &[]).unwrap();
+        let opts = SyncOptions { replace_delete: true, confirm_all: false };
+        let both = async { tokio::join!(run_sender(&mut sender, &src, files, 16 * 1024), run_receiver(&mut receiver, &out, opts)) };
+        let (s, r) = tokio::time::timeout(std::time::Duration::from_secs(60), both).await.expect("the sync ends");
+        assert_eq!((s.unwrap().deleted, r.unwrap().1.deleted), (names.len() as u64, names.len() as u64));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "only the synced file is left");
+        sender.deletes
     }
 }

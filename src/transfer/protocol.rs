@@ -35,6 +35,49 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// travels as ~200 bounded frames instead of one multi-megabyte message.
 pub const MANIFEST_BATCH: usize = 512;
 
+/// Largest encoded payload of one file-list frame (`Manifest`, `ManifestAck`), in bytes.
+/// A peer that names no limit takes 65,536 bytes per data-channel message, and a sealed frame
+/// adds 29 (index 8, header 5, tag 16), so 60 KiB stays under it.
+pub const MAX_LIST_PAYLOAD: usize = 60 * 1024;
+
+/// Largest encoded payload of one `Delete` frame the data channel can carry: its sender writes a
+/// message only if it fits whole in str0m's 128 KiB buffer, and a sealed frame adds 29 bytes. A
+/// prune list this long went as one frame before the lists were cut, and still must: a released
+/// recipient prunes each frame as it arrives.
+pub const MAX_DELETE_PAYLOAD_P2P: usize = 128 * 1024 - 29;
+
+/// Cut a list into the runs its frames carry: a run ends at `max_entries` entries, or before
+/// the entry that would take the frame's encoded payload past `max_payload`. `empty`
+/// is the same frame with no entry. An entry that is over the limit by itself gets a run of
+/// its own; an empty list gives one empty run.
+pub fn batch_list<'a, T: Serialize>(
+    items: &'a [T],
+    max_entries: usize,
+    max_payload: usize,
+    empty: &ControlFrame,
+) -> Vec<&'a [T]> {
+    // Sizes as serde_json writes them, escapes included; each entry is encoded once. These
+    // types cannot fail to serialize.
+    let encoded = |v: Result<Vec<u8>, serde_json::Error>| v.map_or(0, |v| v.len());
+    let envelope = encoded(serde_json::to_vec(empty));
+    let mut runs = Vec::new();
+    let (mut start, mut size) = (0, envelope);
+    for (i, item) in items.iter().enumerate() {
+        let entry = encoded(serde_json::to_vec(item));
+        // The comma ahead of every entry but a run's first.
+        let comma = usize::from(i > start);
+        if i > start && (i - start >= max_entries || size + comma + entry > max_payload) {
+            runs.push(&items[start..i]);
+            start = i;
+            size = envelope + entry;
+        } else {
+            size += comma + entry;
+        }
+    }
+    runs.push(&items[start..]);
+    runs
+}
+
 /// Bytes of framing overhead before the payload (`[tag u8][len u32]`).
 pub const FRAME_HEADER_LEN: usize = 5;
 
@@ -119,7 +162,8 @@ pub enum ControlFrame {
     FileOk { path: String },
     /// Receiver rejected the file (hash mismatch, write error…).
     FileFail { path: String, reason: String },
-    /// The prune set: destination files absent from the source.
+    /// The prune set: destination files absent from the source. One too long for one message of
+    /// the transport comes in several frames; the receiver acts on them at `Done`.
     Delete { paths: Vec<String> },
     /// Run summary, sent by both sides.
     Done { files_sent: u64, bytes: u64, deleted: u64, skipped: u64 },

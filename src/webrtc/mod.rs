@@ -61,6 +61,8 @@ pub(crate) mod dc_tap {
 }
 pub mod net;
 mod receiver;
+#[cfg(test)]
+mod relay_tests;
 mod sender;
 pub mod turn;
 
@@ -236,14 +238,18 @@ impl TurnRelay {
 }
 
 /// Attempt TURN allocation using the first TURN server in `ice_servers`.
-/// On success, injects relay + srflx candidates into `rtc` and returns TurnRelay.
-/// Returns `None` if no TURN server with credentials is found.
+/// On success, injects the relay candidate into `rtc`, and the server-reflexive one unless the
+/// session is `relay_only`, and returns TurnRelay. A relay-only session offers no host candidate,
+/// so a server-reflexive one would make str0m check from the plain socket and then drop the
+/// requests that arrive there: one side believes it is connected and nothing arrives (task 311).
+/// Returns `None` if no TURN server with credentials is found or the allocation fails.
 pub(crate) async fn setup_turn(
     socket: &UdpSocket,
     local_addr: SocketAddr,
     ice_servers: &[ApiIceServer],
     rtc: &mut Rtc,
     gathered: &mut Vec<CandidateInfo>,
+    relay_only: bool,
 ) -> Option<TurnRelay> {
     // Find first TURN server with credentials
     let (turn_uri, username, credential) = ice_servers.iter().find_map(|s| {
@@ -280,8 +286,10 @@ pub(crate) async fn setup_turn(
         add_and_record(rtc, c, gathered);
     }
     // Inject server-reflexive candidate
-    if let Ok(c) = Candidate::server_reflexive(alloc.srflx, local_addr, "udp") {
-        add_and_record(rtc, c, gathered);
+    if !relay_only {
+        if let Ok(c) = Candidate::server_reflexive(alloc.srflx, local_addr, "udp") {
+            add_and_record(rtc, c, gathered);
+        }
     }
 
     let control = TurnControl::new(
@@ -349,7 +357,7 @@ mod tests {
                 fake.send_to(&b.build_raw(), from).await.unwrap();
             }
         };
-        let (relay, ()) = tokio::join!(setup_turn(&socket, local, &servers, &mut rtc, &mut gathered), answering);
+        let (relay, ()) = tokio::join!(setup_turn(&socket, local, &servers, &mut rtc, &mut gathered, true), answering);
         let mut relay = relay.expect("allocated");
         assert_eq!((relay.server_addr, relay.relay_addr), (server, relayed));
 
