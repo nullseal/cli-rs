@@ -24,6 +24,10 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
+# The launcher passes signals and exit codes on (nothing is bumped or built yet).
+node --test scripts/launcher.test.mjs >/dev/null \
+  || { echo "❌ The launcher's tests fail: node --test scripts/launcher.test.mjs"; exit 1; }
+
 # The owner publishes from their own machine, logged in with `npm login`.
 publish_check_login "$SCRIPT_DIR" || exit 1
 

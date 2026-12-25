@@ -51,11 +51,6 @@ anyhow    = "1"
 
 # Password prompt (masked input)
 rpassword = "7"
-# `share --clipboard` (task 319). Pinned: what a read returns (spaces, CRLF, NUL, copied files)
-# was tried on 3.7.0 (note 318), so a new version is tried again before it is taken. No image
-# features: only text and file lists are read. `wayland-data-control`: without it a Wayland
-# clipboard reads as empty.
-arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 qr2term = "0.3.3"
 
 # Folder shares (task 051) — pure-Rust zip pack/extract compiled into the binary.
@@ -102,7 +97,8 @@ rustix = { version = "1", features = ["fs"] }
 # parent's handle, `SetFileInformationByHandle` for rename and delete), a reparse point at any step is
 # refused. Only the calls `src/safe_dir/windows.rs` makes, and for `get --clipboard` (task 320) the few of
 # `src/clipboard.rs` that arboard does not offer, so only the features they need; version
-# 0.61 is already in Cargo.lock (through mio and tokio), so no package is added.
+# 0.101 is already in Cargo.lock (through anstyle, which clap uses), so no package is added.
+# arboard, mio, tokio and others still use version 0.61.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
@@ -116,10 +112,29 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 # Task 320: the macOS write of `get --clipboard`, for the one option arboard does not have ("this device
-# only"). Both are already in Cargo.lock through arboard, so no package is added.
+# only"). All three are already in Cargo.lock through arboard.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Task 338: `exception::catch`, so that an exception of the pasteboard is a failed step and not the
+# end of the program. It adds one package, `objc2-exception-helper`, one Objective-C file.
+# It needs unwinding: with `panic = "abort"` (or `-fno-objc-exceptions` for that file) nothing is
+# caught, so set neither in a profile, a cargo config or the release build.
+objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
+# `share --clipboard` (task 319) on macOS and Windows. Pinned: what a read returns (spaces, CRLF,
+# NUL, copied files) was tried on 3.7.0 (note 318), so a new version is tried again before it is
+# taken. No image features: only text and file lists are read.
+[target.'cfg(not(all(unix, not(target_os = "macos"))))'.dependencies]
+arboard = { version = "=3.7.0", default-features = false }
+
+# Task 336: where `DISPLAY` is read, the CLI reads the X11 and Wayland clipboards itself
+# (`src/clipboard/linux.rs`). Both are already in Cargo.lock through arboard, so no package is added.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Pinned: what a Wayland read returns was tried on 0.9.5 (task 336).
+wl-clipboard-rs = "=0.9.5"
+# Pinned: the long-text protocol of the X11 read was tried on 0.13.2 (task 336).
+x11rb = "=0.13.2"
 
 [dev-dependencies]
 # `test-util` (dev-only — it does not reach the shipped binary) gives tests a

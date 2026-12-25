@@ -298,3 +298,69 @@ async fn a_local_transfer_still_carries_the_raw_content_with_no_nsh1_envelope() 
     assert!(!saved.starts_with(b"NSH1"));
     assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1, "one file, nothing else");
 }
+
+// ── Task 349: the arguments of `get --local` ─────────────────────────────────
+
+/// A listener on 127.0.0.1 that closes what it accepts, and how often something connected.
+async fn counting_listener() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = count.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (address, count)
+}
+
+#[cfg(unix)]
+extern "C" {
+    /// POSIX `setsid(2)`, from the C library that every Unix program links.
+    fn setsid() -> i32;
+}
+
+/// Run `args` to its end with core at a listener, and on Unix in a session of its own, so that
+/// there is no terminal to wait at. Also how often something connected to core.
+async fn with_counted_core(args: &[&str]) -> (std::process::Output, usize) {
+    let (core, connected) = counting_listener().await;
+    let mut command = base_command(args);
+    command.env("CLI_APPS_CORE_URL", format!("http://{core}"));
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    // SAFETY: `setsid` is async-signal-safe and takes nothing; nothing else runs before `exec`.
+    unsafe {
+        command.pre_exec(|| if setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let out = tokio::time::timeout(Duration::from_secs(60), command.output())
+        .await
+        .expect("the recipient exits")
+        .unwrap();
+    // A connection the child made is waiting to be accepted by now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (out, connected.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_link_with_local_is_ignored_with_a_warning_and_core_gets_no_request() {
+    let (address, connected) = counting_listener().await;
+    let (out, at_core) = with_counted_core(&["get", "s/k7m29xqp4tna", "--local", "-a", &address, "-p", PASSWORD]).await;
+    let err = plain(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Ignoring URL argument — using local transfer."), "{err}");
+    assert_eq!(at_core, 0, "core got a request");
+    assert_eq!(connected.load(std::sync::atomic::Ordering::SeqCst), 1, "the local flow went to the address: {err}");
+}
+
+/// With `--pipe` there is no question: the password is empty, the length check refuses it before
+/// any connection, and nothing is written.
+#[tokio::test]
+async fn pipe_get_local_without_a_password_ends_with_no_question_and_no_connection() {
+    let (address, connected) = counting_listener().await;
+    let (out, at_core) = with_counted_core(&["--pipe", "get", "--local", "-a", &address]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "no question and, with --pipe, no sentence");
+    assert!(out.stdout.is_empty());
+    assert_eq!((at_core, connected.load(std::sync::atomic::Ordering::SeqCst)), (0, 0));
+}

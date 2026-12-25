@@ -9,14 +9,31 @@ use std::path::PathBuf;
 use crate::commands::{display, log};
 use crate::commands::share::MAX_TEXT_LENGTH;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+
 /// Why the clipboard gave no text to share. Our own words, never the library's.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClipboardError {
-    /// Empty, an image, or not readable at all.
+    /// Empty, an image, or (on macOS and Windows) not readable at all.
     NoText,
+    /// No text on Wayland, which is read alone even when X11 holds one.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    NoTextOnWayland,
+    /// Linux without a display.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    NoDisplay,
+    /// The clipboard cannot be opened, or what it holds is not a text as it should be.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    Unreadable,
+    /// The program that holds the text, or the display server, did not answer in time.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    NoAnswer,
+    /// Over SSH the clipboard is the one of the computer the user is connected to, not their own.
+    OverSsh,
     /// Copied files: a read can return their list of paths as if it were text.
     Files,
-    /// `DISPLAY` names a host: the text would cross the network in the clear.
+    /// `DISPLAY` names a host: the text could cross the network in the clear.
     RemoteDisplay,
     /// Spaces and line breaks only.
     OnlySpaces,
@@ -31,14 +48,24 @@ impl fmt::Display for ClipboardError {
         match self {
             Self::NoText => {
                 f.write_str("The clipboard holds no text. Copy some text first, or pipe it in: nullseal share - --stdin")?;
-                if cfg!(target_os = "macos") {
-                    f.write_str(". The terminal may also not be allowed to read the clipboard.")?;
-                }
-                Ok(())
+                f.write_str(no_text_addition(cfg!(target_os = "macos")))
             }
+            Self::NoTextOnWayland => f.write_str(
+                "The Wayland clipboard holds no text. Copy some text first, or pipe it in: nullseal share - --stdin",
+            ),
+            Self::NoDisplay => f.write_str(
+                "There is no desktop session here, so there is no clipboard to read. Pipe the text in instead: nullseal share - --stdin",
+            ),
+            Self::Unreadable => f.write_str("The clipboard cannot be read. Pipe the text in instead: nullseal share - --stdin"),
+            Self::NoAnswer => f.write_str(
+                "The clipboard did not answer within 10 seconds. Copy the text again, or pipe it in: nullseal share - --stdin",
+            ),
+            Self::OverSsh => f.write_str(
+                "share --clipboard does not work over SSH: it would read the clipboard of the other computer. Pipe the text in instead: nullseal share - --stdin",
+            ),
             Self::Files => f.write_str("The clipboard holds files, not text. Share a file with --file <path>."),
             Self::RemoteDisplay => f.write_str(
-                "This display is on another computer, so its clipboard would cross the network unencrypted. Pipe the text in instead: nullseal share - --stdin",
+                "This display may be on another computer, and its clipboard could cross the network unencrypted. Pipe the text in instead: nullseal share - --stdin",
             ),
             Self::OnlySpaces => f.write_str("The clipboard holds only spaces."),
             Self::TooLong(n) => write!(f, "The clipboard holds {n} characters; a text can have at most {MAX_TEXT_LENGTH}."),
@@ -50,6 +77,15 @@ impl fmt::Display for ClipboardError {
 }
 
 impl std::error::Error for ClipboardError {}
+
+/// What a Mac says more when there is no text.
+fn no_text_addition(on_macos: bool) -> &'static str {
+    if on_macos {
+        ". The terminal may also not be allowed to read the clipboard."
+    } else {
+        ""
+    }
+}
 
 /// Why `get --clipboard` is refused, before anything is asked or requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +111,7 @@ impl fmt::Display for CopyRefused {
 /// A text that was not copied as it should be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteError {
-    /// Nothing was written: what the clipboard holds is the user's own.
+    /// Nothing of the text is there: what the clipboard holds, if anything, is not ours to clear.
     NothingWritten,
     /// The text, or a part of it, may be there, and without its marks.
     #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
@@ -148,20 +184,24 @@ const MAC_STEPS: [MacStep; 3] = [MacStep::ThisDeviceOnly, MacStep::Concealed, Ma
 trait Backend {
     /// The copied files; an error means there is no file list.
     fn files(&mut self) -> Result<Vec<PathBuf>, ()>;
-    fn text(&mut self) -> Result<String, ()>;
+    /// The text, or why there is none.
+    fn text(&mut self) -> Result<String, ClipboardError>;
     /// Open it and close it again, nothing else.
     fn probe(&mut self) -> Result<(), ()>;
     fn write_marked(&mut self, text: &str) -> Result<(), WriteError>;
     fn empty(&mut self) -> Result<(), ()>;
 }
 
+#[cfg(not(all(unix, not(target_os = "macos"))))]
 impl Backend for arboard::Clipboard {
+    // The read of `share --clipboard` (this and `text`) is not under `caught`; only its opening is
+    // (`system()`). An exception here ends the program, and nothing is lost by it.
     fn files(&mut self) -> Result<Vec<PathBuf>, ()> {
         self.get().file_list().map_err(drop)
     }
 
-    fn text(&mut self) -> Result<String, ()> {
-        self.get_text().map_err(drop)
+    fn text(&mut self) -> Result<String, ClipboardError> {
+        self.get_text().map_err(|_| ClipboardError::NoText)
     }
 
     fn probe(&mut self) -> Result<(), ()> {
@@ -203,22 +243,21 @@ impl Backend for arboard::Clipboard {
         use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeString};
         use objc2_foundation::{ns_string, NSString};
         // The library was made, so there is a pasteboard: this call does not find none.
-        let pasteboard = NSPasteboard::generalPasteboard();
-        for step in MAC_STEPS {
-            let done = match step {
-                MacStep::ThisDeviceOnly => {
-                    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-                    true
-                }
-                MacStep::Concealed => pasteboard.setString_forType(ns_string!(""), ns_string!("org.nspasteboard.ConcealedType")),
-                // SAFETY: a constant string of the system.
-                MacStep::Text => pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }),
-            };
-            if !done {
-                return Err(WriteError::Unfinished);
-            }
-        }
-        Ok(())
+        let pasteboard = caught(NSPasteboard::generalPasteboard).ok_or(WriteError::NothingWritten)?;
+        write_steps(
+            &mut |step| {
+                caught(|| match step {
+                    MacStep::ThisDeviceOnly => {
+                        pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+                        true
+                    }
+                    MacStep::Concealed => pasteboard.setString_forType(ns_string!(""), ns_string!("org.nspasteboard.ConcealedType")),
+                    // SAFETY: a constant string of the system.
+                    MacStep::Text => pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }),
+                })
+            },
+            &mut || caught(|| pasteboard.changeCount()),
+        )
     }
 
     /// Not on Linux: `check` refuses there.
@@ -228,8 +267,53 @@ impl Backend for arboard::Clipboard {
     }
 
     fn empty(&mut self) -> Result<(), ()> {
-        self.clear().map_err(drop)
+        caught(|| self.clear()).ok_or(())?.map_err(drop)
     }
+}
+
+/// Run a call of the system; `None` when it raised an exception (macOS documents that the
+/// pasteboard may, when it cannot be reached). Rust cannot catch one by itself: the process would
+/// end, and a one-time text with it. Catching needs unwinding (see `Cargo.toml`).
+#[cfg(target_os = "macos")]
+fn caught<T>(call: impl FnOnce() -> T) -> Option<T> {
+    objc2::exception::catch(std::panic::AssertUnwindSafe(call)).ok()
+}
+
+/// Only macOS raises.
+#[cfg(not(unix))]
+fn caught<T>(call: impl FnOnce() -> T) -> Option<T> {
+    Some(call())
+}
+
+/// The steps of a copy on macOS, and what one that stops leaves. `step` is `None` when the system
+/// raised an exception and `Some(false)` when it said no. `count` reads the pasteboard's change
+/// count, `None` when it cannot. When in doubt the answer is `Unfinished`, so that it is cleared: a
+/// text that may be there matters more than another program's copy.
+#[cfg(any(target_os = "macos", test))]
+fn write_steps(
+    step: &mut dyn FnMut(MacStep) -> Option<bool>,
+    count: &mut dyn FnMut() -> Option<isize>,
+) -> Result<(), WriteError> {
+    // The count after our last step that was done. Asked each time, as we do not know whether our
+    // own writes move it.
+    let mut ours = None;
+    for next in MAC_STEPS {
+        let error = match step(next) {
+            Some(true) => {
+                ours = count();
+                continue;
+            }
+            // Before the text step nothing of the text can be there.
+            _ if next != MacStep::Text => WriteError::NothingWritten,
+            // An exception at the text step: the count is not asked.
+            None => WriteError::Unfinished,
+            // Another program has the clipboard only when both counts are known and differ.
+            Some(false) if ours.zip(count()).is_some_and(|(ours, now)| ours != now) => WriteError::NothingWritten,
+            Some(false) => WriteError::Unfinished,
+        };
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The calls the library does not offer.
@@ -281,7 +365,7 @@ mod windows {
     }
 }
 
-/// The rules of a read: the display first (before the clipboard is opened), then files, then text.
+/// The rules of a read: SSH and the display first (before the clipboard is opened), then files, then text.
 struct Guarded<O> {
     /// Whether a copied text outlives this program here.
     keeps_copies: bool,
@@ -304,36 +388,40 @@ impl<O> Guarded<O> {
     }
 }
 
-impl<B: Backend, O: FnMut() -> Result<B, ()>> Clipboard for Guarded<O> {
+impl<B: Backend, O: FnMut() -> Result<B, ClipboardError>> Clipboard for Guarded<O> {
     fn read(&mut self) -> Result<String, ClipboardError> {
+        // Not on Linux: there `DISPLAY` decides, and without a display there is nothing to read.
+        if self.keeps_copies && self.over_ssh {
+            return Err(ClipboardError::OverSsh);
+        }
         // An empty `DISPLAY` is no display. One that is not Unicode is one we do not know.
         if let Some(display) = self.display.as_deref().filter(|d| !d.is_empty()) {
             if !display.to_str().is_some_and(is_local_display) {
                 return Err(ClipboardError::RemoteDisplay);
             }
         }
-        let mut clipboard = (self.open)().map_err(|()| ClipboardError::NoText)?;
+        let mut clipboard = (self.open)()?;
         // Only a list that names a file counts: an X11 owner that answers any request with its
         // text, or a list of web addresses, gives an empty one.
         if clipboard.files().is_ok_and(|files| !files.is_empty()) {
             return Err(ClipboardError::Files);
         }
-        clipboard.text().map_err(|()| ClipboardError::NoText)
+        clipboard.text()
     }
 
     fn check(&mut self) -> Result<(), CopyRefused> {
         self.takes_copies()?;
-        (self.open)().and_then(|mut clipboard| clipboard.probe()).map_err(|()| CopyRefused::CannotOpen)
+        (self.open)().map_err(drop).and_then(|mut clipboard| clipboard.probe()).map_err(|()| CopyRefused::CannotOpen)
     }
 
     fn write(&mut self, text: &str) -> Result<(), WriteError> {
         self.takes_copies().map_err(|_| WriteError::NothingWritten)?;
-        (self.open)().map_err(|()| WriteError::NothingWritten)?.write_marked(text)
+        (self.open)().map_err(|_| WriteError::NothingWritten)?.write_marked(text)
     }
 
     fn clear(&mut self) -> Result<(), ()> {
         self.takes_copies().map_err(drop)?;
-        (self.open)()?.empty()
+        (self.open)().map_err(drop)?.empty()
     }
 }
 
@@ -451,7 +539,41 @@ pub async fn get_and_copy(
     }
 }
 
-/// The real clipboard. Called only in `async_main`. A test build panics here, so that no
+/// How long a read on Linux may take in all.
+#[cfg(all(unix, not(target_os = "macos")))]
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A clipboard whose read has an end. On Linux another program holds the text and may never hand
+/// it over, and the display server may never answer. The read runs on a thread of its own, which
+/// ends with this program; a second read finds no clipboard.
+#[cfg(all(unix, not(target_os = "macos")))]
+struct Limited<C>(Option<C>, std::time::Duration);
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl<C: Clipboard + Send + 'static> Clipboard for Limited<C> {
+    fn read(&mut self) -> Result<String, ClipboardError> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let mut inner = self.0.take().ok_or(ClipboardError::Unreadable)?;
+        let (done, answer) = channel();
+        std::thread::spawn(move || done.send(inner.read()));
+        answer.recv_timeout(self.1).unwrap_or_else(|e| {
+            // Not in time, or the reader died.
+            Err(if e == RecvTimeoutError::Timeout { ClipboardError::NoAnswer } else { ClipboardError::Unreadable })
+        })
+    }
+
+    fn check(&mut self) -> Result<(), CopyRefused> {
+        self.0.as_mut().map_or(Err(CopyRefused::CannotOpen), Clipboard::check)
+    }
+}
+
+/// Whether the program was started over SSH, by the value of `SSH_CONNECTION`.
+fn started_over_ssh(connection: Option<OsString>) -> bool {
+    connection.is_some_and(|connection| !connection.is_empty())
+}
+
+/// The real clipboard. `async_main` calls it for `get --clipboard` and hands it to
+/// `prepare_share`, which calls it for `share --clipboard`. A test build panics here, so that no
 /// test can read the clipboard of whoever runs the suite.
 pub fn system() -> Box<dyn Clipboard> {
     #[cfg(test)]
@@ -465,8 +587,20 @@ pub fn system() -> Box<dyn Clipboard> {
         let display = None;
         let keeps_copies = cfg!(any(windows, target_os = "macos"));
         // Set by the SSH server, on every system.
-        let over_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|connection| !connection.is_empty());
-        Box::new(Guarded { keeps_copies, over_ssh, display, open: || arboard::Clipboard::new().map_err(drop) })
+        let over_ssh = started_over_ssh(std::env::var_os("SSH_CONNECTION"));
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        return Box::new(Guarded {
+            keeps_copies,
+            over_ssh,
+            display,
+            open: || caught(arboard::Clipboard::new).and_then(Result::ok).ok_or(ClipboardError::NoText),
+        });
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let shown = display.clone();
+            let open = move || linux::open(shown.as_deref().and_then(|d| d.to_str()));
+            Box::new(Limited(Some(Guarded { keeps_copies, over_ssh, display, open }), READ_LIMIT))
+        }
     }
 }
 
@@ -544,6 +678,13 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
+    /// The guard of the tests of `get --clipboard`: a `get` that reads the clipboard fails them.
+    #[test]
+    #[should_panic(expected = "get --clipboard never reads the clipboard")]
+    fn the_fake_of_get_clipboard_fails_a_read() {
+        let _ = fake::Fake::new().read();
+    }
+
     /// A clipboard in memory, holding `files` and `text`.
     #[derive(Clone, Default)]
     struct Held {
@@ -559,8 +700,8 @@ mod tests {
             self.files.clone().ok_or(())
         }
 
-        fn text(&mut self) -> Result<String, ()> {
-            self.text.clone().ok_or(())
+        fn text(&mut self) -> Result<String, ClipboardError> {
+            self.text.clone().ok_or(ClipboardError::NoText)
         }
 
         fn probe(&mut self) -> Result<(), ()> {
@@ -582,10 +723,15 @@ mod tests {
 
     /// Read `held` with `display`; also how often the clipboard was opened.
     fn read(display: Option<&OsStr>, held: Held) -> (Result<String, ClipboardError>, usize) {
+        read_over(false, display, held)
+    }
+
+    /// The same, started over SSH or not.
+    fn read_over(over_ssh: bool, display: Option<&OsStr>, held: Held) -> (Result<String, ClipboardError>, usize) {
         let mut opened = 0;
         let got = Guarded {
             keeps_copies: true,
-            over_ssh: false,
+            over_ssh,
             display: display.map(OsStr::to_owned),
             open: || {
                 opened += 1;
@@ -651,10 +797,147 @@ mod tests {
     }
 
     #[test]
-    fn no_text_and_a_clipboard_that_cannot_be_opened_are_no_text() {
+    fn over_ssh_nothing_is_opened_on_macos_and_windows_and_linux_goes_by_the_display() {
+        let read = |keeps_copies, display: Option<&str>| {
+            let mut opened = 0;
+            let open = || {
+                opened += 1;
+                Ok(held(None, Some("made-up")))
+            };
+            let got = Guarded { keeps_copies, over_ssh: true, display: display.map(OsString::from), open }.read();
+            (got, opened)
+        };
+        assert_eq!(read(true, None), (Err(ClipboardError::OverSsh), 0));
+        // SSH is asked first: a display that names a host does not change the sentence.
+        assert_eq!(read(true, Some("localhost:10.0")), (Err(ClipboardError::OverSsh), 0));
+        assert_eq!(read(false, Some("localhost:10.0")), (Err(ClipboardError::RemoteDisplay), 0));
+        assert_eq!(read(false, Some(":0")), (Ok("made-up".to_owned()), 1));
+    }
+
+    #[test]
+    fn a_read_over_ssh_opens_nothing_where_copies_last() {
+        assert_eq!(read_over(true, None, held(None, Some("made-up"))), (Err(ClipboardError::OverSsh), 0));
+    }
+
+    #[test]
+    fn a_display_number_above_16_bits_is_not_local() {
+        for local in [":65535", ":0.65535"] {
+            assert!(is_local_display(local), "{local:?}");
+        }
+        for other in [":65536", ":0.65536"] {
+            assert!(!is_local_display(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_sentence_of_a_text_that_is_the_password() {
+        assert_eq!(
+            ClipboardError::IsPassword.to_string(),
+            "The clipboard holds the password, not the text to share. Copy the text and try again."
+        );
+    }
+
+    #[test]
+    fn only_a_mac_adds_to_the_sentence_of_no_text() {
+        assert_eq!(no_text_addition(true), ". The terminal may also not be allowed to read the clipboard.");
+        assert_eq!(no_text_addition(false), "");
+    }
+
+    #[test]
+    fn a_call_is_over_ssh_when_ssh_connection_is_set_and_not_empty() {
+        assert!(!started_over_ssh(None));
+        assert!(!started_over_ssh(Some(OsString::new())));
+        assert!(started_over_ssh(Some(OsString::from("made-up"))));
+    }
+
+    /// Somewhere to write that fails once, at the first write.
+    struct FailsFirst(bool);
+
+    impl fmt::Write for FailsFirst {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            if std::mem::replace(&mut self.0, true) { Ok(()) } else { Err(fmt::Error) }
+        }
+    }
+
+    /// The two sentences that are written in two parts stop at the first part that cannot be written.
+    #[test]
+    fn a_sentence_that_cannot_be_written_is_an_error() {
+        use fmt::Write;
+        assert_eq!(write!(FailsFirst(false), "{}", CopyRefused::NotOnLinux), Err(fmt::Error));
+        assert_eq!(write!(FailsFirst(false), "{}", ClipboardError::NoText), Err(fmt::Error));
+    }
+
+    #[test]
+    fn no_text_is_no_text_and_a_clipboard_that_cannot_be_opened_says_why() {
         assert_eq!(read(None, held(None, None)).0, Err(ClipboardError::NoText));
-        let mut closed = Guarded { keeps_copies: true, over_ssh: false, display: None, open: || Err::<Held, ()>(()) };
-        assert_eq!(closed.read(), Err(ClipboardError::NoText));
+        for why in [
+            ClipboardError::NoText,
+            ClipboardError::NoTextOnWayland,
+            ClipboardError::NoDisplay,
+            ClipboardError::Unreadable,
+            ClipboardError::NoAnswer,
+        ] {
+            let want = format!("{why:?}");
+            let mut why = Some(why);
+            let open = move || Err::<Held, _>(why.take().expect("opened once"));
+            let got = Guarded { keeps_copies: true, over_ssh: false, display: None, open }.read();
+            assert_eq!(format!("{:?}", got.unwrap_err()), want);
+        }
+    }
+
+    // ── the limit of a read (task 336) ──
+
+    /// A clipboard that answers `None` never, `Some("")` by dying, and otherwise what it holds.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    struct Answers(Option<&'static str>);
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl Clipboard for Answers {
+        fn read(&mut self) -> Result<String, ClipboardError> {
+            let Some(text) = self.0 else {
+                loop {
+                    std::thread::park();
+                }
+            };
+            assert!(!text.is_empty(), "a reader that dies");
+            Ok(text.to_owned())
+        }
+
+        fn check(&mut self) -> Result<(), CopyRefused> {
+            Err(CopyRefused::NotOnLinux)
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_clipboard_that_does_not_answer_is_given_up() {
+        use std::time::Duration;
+        assert_eq!(Limited(Some(Answers(None)), Duration::from_millis(50)).read(), Err(ClipboardError::NoAnswer));
+        // The sentence names the limit.
+        assert_eq!(READ_LIMIT, Duration::from_secs(10));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_reader_that_answers_is_heard_one_that_dies_is_unreadable_and_none_reads_twice() {
+        let limit = std::time::Duration::from_secs(60);
+        let mut clipboard = Limited(Some(Answers(Some("made-up"))), limit);
+        assert_eq!(clipboard.check(), Err(CopyRefused::NotOnLinux));
+        assert_eq!(clipboard.read(), Ok("made-up".to_owned()));
+        assert_eq!(clipboard.read(), Err(ClipboardError::Unreadable));
+        assert_eq!(clipboard.check(), Err(CopyRefused::CannotOpen));
+        assert_eq!(Limited(Some(Answers(Some(""))), limit).read(), Err(ClipboardError::Unreadable));
+    }
+
+    /// The fake would take a write and a clear; `Limited` hands it neither.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_clipboard_with_a_limit_takes_no_write_and_no_clear() {
+        let _ = fake::take_events();
+        let mut clipboard = Limited(Some(fake::Fake::new()), std::time::Duration::from_secs(60));
+        assert_eq!(clipboard.write("made-up"), Err(WriteError::NothingWritten));
+        assert_eq!(clipboard.clear(), Err(()));
+        assert_eq!(fake::take_events(), [""; 0]);
     }
 
     // ── read, check, say, then ask ──
@@ -782,7 +1065,33 @@ mod tests {
         }
         assert_eq!(
             ClipboardError::RemoteDisplay.to_string(),
-            "This display is on another computer, so its clipboard would cross the network unencrypted. Pipe the text in instead: nullseal share - --stdin"
+            "This display may be on another computer, and its clipboard could cross the network unencrypted. Pipe the text in instead: nullseal share - --stdin"
+        );
+        // Each is a fixed sentence: none can hold a text.
+        for (error, sentence) in [
+            (
+                ClipboardError::NoTextOnWayland,
+                "The Wayland clipboard holds no text. Copy some text first, or pipe it in: nullseal share - --stdin",
+            ),
+            (
+                ClipboardError::NoDisplay,
+                "There is no desktop session here, so there is no clipboard to read. Pipe the text in instead: nullseal share - --stdin",
+            ),
+            (ClipboardError::Unreadable, "The clipboard cannot be read. Pipe the text in instead: nullseal share - --stdin"),
+            (
+                ClipboardError::NoAnswer,
+                "The clipboard did not answer within 10 seconds. Copy the text again, or pipe it in: nullseal share - --stdin",
+            ),
+        ] {
+            assert_eq!(error.to_string(), sentence);
+        }
+    }
+
+    #[test]
+    fn the_sentence_of_a_read_over_ssh() {
+        assert_eq!(
+            ClipboardError::OverSsh.to_string(),
+            "share --clipboard does not work over SSH: it would read the clipboard of the other computer. Pipe the text in instead: nullseal share - --stdin"
         );
     }
 
@@ -838,7 +1147,7 @@ mod tests {
             display: None,
             open: || {
                 opened += 1;
-                held.clone().ok_or(())
+                held.clone().ok_or(ClipboardError::Unreadable)
             },
         }
         .check();
@@ -888,7 +1197,7 @@ mod tests {
     #[test]
     fn a_text_is_written_as_it_is_and_cleared_where_copies_last() {
         let text = "a\r\nb 🔑\r\n";
-        let open = |keeps_copies, over_ssh, held: Option<Held>| Guarded { keeps_copies, over_ssh, display: None, open: move || held.clone().ok_or(()) };
+        let open = |keeps_copies, over_ssh, held: Option<Held>| Guarded { keeps_copies, over_ssh, display: None, open: move || held.clone().ok_or(ClipboardError::Unreadable) };
         let held = Held::default();
         let mut clipboard = open(true, false, Some(held.clone()));
         assert_eq!(clipboard.write(text), Ok(()));
@@ -912,6 +1221,99 @@ mod tests {
             ["ExcludeClipboardContentFromMonitorProcessing", "CanUploadToCloudClipboard", "CanIncludeInClipboardHistory"]
         );
         assert_eq!(MAC_STEPS, [MacStep::ThisDeviceOnly, MacStep::Concealed, MacStep::Text]);
+    }
+
+    /// `write_steps` over steps that end as `ends` says and reads of the change count that give
+    /// `counts`, in order. Also what it asked for, in order.
+    fn mac_copy(ends: [Option<bool>; 3], counts: &[Option<isize>]) -> (Result<(), WriteError>, Vec<String>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut counts = counts.iter();
+        let got = write_steps(
+            &mut |step| {
+                asked.borrow_mut().push(format!("{step:?}"));
+                ends[MAC_STEPS.iter().position(|s| *s == step).expect("a step of the list")]
+            },
+            &mut || {
+                asked.borrow_mut().push("count".to_owned());
+                *counts.next().expect("no more reads of the count than listed")
+            },
+        );
+        (got, asked.into_inner())
+    }
+
+    const DONE: Option<bool> = Some(true);
+    const NO: Option<bool> = Some(false);
+    const RAISED: Option<bool> = None;
+
+    #[test]
+    fn a_copy_on_macos_reads_the_count_after_each_step_that_is_done() {
+        let got = mac_copy([DONE; 3], &[Some(1), Some(2), Some(3)]);
+        assert_eq!(got.0, Ok(()));
+        assert_eq!(got.1, ["ThisDeviceOnly", "count", "Concealed", "count", "Text", "count"]);
+    }
+
+    /// Nothing of the text can be there yet, so nothing is cleared, and the count is not asked.
+    #[test]
+    fn a_copy_on_macos_that_stops_before_the_text_wrote_nothing() {
+        for end in [NO, RAISED] {
+            let got = mac_copy([end, DONE, DONE], &[]);
+            assert_eq!(got, (Err(WriteError::NothingWritten), vec!["ThisDeviceOnly".to_owned()]), "{end:?}");
+            // Whether or not another program has taken the clipboard since.
+            let got = mac_copy([DONE, end, DONE], &[Some(1)]);
+            assert_eq!(got.0, Err(WriteError::NothingWritten), "{end:?}");
+            assert_eq!(got.1, ["ThisDeviceOnly", "count", "Concealed"], "{end:?}");
+        }
+    }
+
+    /// The counts: after step 1, after step 2, and after the NO.
+    #[test]
+    fn a_no_at_the_text_on_macos_is_cleared_unless_another_program_has_the_clipboard() {
+        for (counts, want) in [
+            // Our own steps moved the count, and nothing has since.
+            ([Some(1), Some(2), Some(2)], WriteError::Unfinished),
+            // Our own writes do not move it.
+            ([Some(1), Some(1), Some(1)], WriteError::Unfinished),
+            ([Some(1), Some(2), Some(3)], WriteError::NothingWritten),
+            // A count that could not be read, after step 2 or now.
+            ([Some(1), None, Some(3)], WriteError::Unfinished),
+            ([Some(1), Some(2), None], WriteError::Unfinished),
+            ([None, None, None], WriteError::Unfinished),
+        ] {
+            let got = mac_copy([DONE, DONE, NO], &counts);
+            assert_eq!(got.0, Err(want), "{counts:?}");
+            assert_eq!(got.1, ["ThisDeviceOnly", "count", "Concealed", "count", "Text", "count"], "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn an_exception_at_the_text_on_macos_is_cleared_without_asking_the_count() {
+        let got = mac_copy([DONE, DONE, RAISED], &[Some(1), Some(2)]);
+        assert_eq!(got.0, Err(WriteError::Unfinished));
+        assert_eq!(got.1, ["ThisDeviceOnly", "count", "Concealed", "count", "Text"]);
+    }
+
+    // The two tests below are the only proof that an exception is caught in our build. They touch no
+    // pasteboard. The Mac trial runs them by the prefix `mac_exception_`, which no other test has.
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_exception_thrown_is_caught() {
+        use objc2::exception::{throw, Exception};
+        use objc2::rc::Retained;
+        use objc2::runtime::NSObject;
+        // SAFETY: any object can be thrown, and nothing is asked of this one.
+        let thrown: Retained<Exception> = unsafe { Retained::cast_unchecked(NSObject::new()) };
+        assert_eq!(caught(|| -> () { throw(thrown) }), None);
+        assert_eq!(caught(|| 7), Some(7));
+    }
+
+    /// One the system raises itself: a part of a string from beyond its end.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_exception_of_the_system_is_caught() {
+        use objc2_foundation::NSString;
+        assert!(caught(|| NSString::from_str("a").substringFromIndex(5)).is_none());
+        assert_eq!(caught(|| 7), Some(7));
     }
 
     #[test]

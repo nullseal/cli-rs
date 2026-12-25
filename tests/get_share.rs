@@ -373,3 +373,78 @@ async fn get_with_an_output_that_is_a_file_exits_one_and_makes_no_request() {
     assert!(seen(&server).await.is_empty(), "no request, not even the access check");
     assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
 }
+
+// ── Task 349: what `get` refuses on its arguments alone ──────────────────────
+
+/// A listener on 127.0.0.1 that closes what it accepts, and how often something connected.
+#[cfg(unix)]
+async fn counting_listener() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = count.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (address, count)
+}
+
+#[cfg(unix)]
+extern "C" {
+    /// POSIX `setsid(2)`, from the C library that every Unix program links.
+    fn setsid() -> i32;
+}
+
+/// `args` with core at a listener, in a session of its own so that there is no terminal to wait
+/// at: exit 1, `sentence`, nothing asked, nothing printed, and nothing connected, neither to core
+/// nor to `other`.
+#[cfg(unix)]
+async fn refused_with_no_request(args: &[&str], sentence: &str, other: Option<&std::sync::atomic::AtomicUsize>) {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    let (core, connected) = counting_listener().await;
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nullseal"));
+    command.args(args).env("CLI_APPS_CORE_URL", format!("http://{core}"));
+    command.env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1");
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // SAFETY: `setsid` is async-signal-safe and takes nothing; nothing else runs before `exec`.
+    unsafe {
+        command.pre_exec(|| if setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let child = tokio::process::Command::from(command).kill_on_drop(true).spawn().unwrap();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("the call did not end")
+        .unwrap();
+    // A connection the child made is waiting to be accepted by now.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+    assert!(err.contains(sentence), "{args:?}: {err}");
+    assert!(!err.contains("Password"), "{args:?}: {err}");
+    assert!(out.stdout.is_empty(), "{args:?}");
+    assert_eq!(connected.load(SeqCst), 0, "{args:?}: something connected to core");
+    assert_eq!(other.map_or(0, |count| count.load(SeqCst)), 0, "{args:?}: something connected to the address");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn get_with_yes_and_without_replace_delete_is_refused_with_no_request() {
+    refused_with_no_request(&["get", "s/k7m29xqp4tna", "-y"], "-y/--yes only applies to --replace-delete", None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn get_with_an_address_and_no_local_is_refused_with_no_request() {
+    let (address, connected) = counting_listener().await;
+    let args = ["get", "s/k7m29xqp4tna", "-a", &address, "-p", PASSWORD];
+    refused_with_no_request(&args, "-a/--address requires --local", Some(&connected)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn get_with_no_link_and_no_local_is_refused_with_no_request() {
+    refused_with_no_request(&["get"], "Missing <URL>. Provide a share URL or use --local for local discovery.", None).await;
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-const { execFileSync } = require("child_process");
+const { spawn } = require("child_process");
+const os = require("os");
 const path = require("path");
 
 const PLATFORMS = {
@@ -38,9 +39,39 @@ function getBinaryPath() {
   }
 }
 
-const bin = getBinaryPath();
-const result = require("child_process").spawnSync(bin, process.argv.slice(2), {
-  stdio: "inherit",
-});
+// The signals that ask a program to end. A signal sent to this process alone (`kill`, a supervisor, a
+// parent program) does not reach the program, so it is passed on. SIGUSR1 is here for one more reason: Node
+// would open its debugger port on it. On Windows there is nothing to pass: the console tells both processes,
+// and Node's kill() there ends a program outright.
+const PASSED_ON =
+  process.platform === "win32" ? [] : ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2"];
 
-process.exit(result.status ?? 1);
+function couldNotStart(err) {
+  console.error(`nullseal: could not start the program: ${err.message}`);
+  process.exit(1);
+}
+
+function run(bin, args) {
+  let child;
+  // Listen before the start, so that no signal can end this process and leave the program behind.
+  // A signal to the whole group (Ctrl-C) reaches the program twice, once from the terminal and once from here.
+  // That is harmless while the program has no signal handler of its own; look again if it ever gets one.
+  for (const name of PASSED_ON) process.on(name, () => child.kill(name));
+
+  try {
+    child = spawn(bin, args, { stdio: "inherit" });
+  } catch (err) {
+    couldNotStart(err);
+  }
+  child.on("error", couldNotStart);
+  child.on("exit", (code, signal) => {
+    if (signal === null) process.exit(code);
+    // End the way the program ended, so that a calling shell or supervisor sees the same signal.
+    for (const name of PASSED_ON) process.removeAllListeners(name);
+    process.kill(process.pid, signal);
+    // Still here: the signal does not end this process (process 1 of a container).
+    process.exit(128 + os.constants.signals[signal]);
+  });
+}
+
+run(getBinaryPath(), process.argv.slice(2));

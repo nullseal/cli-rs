@@ -17,7 +17,7 @@
     },
     "crates/p2p-control/src/events.rs": {
       "lines": {
-        "percent": 99.48,
+        "percent": 99.53,
         "missed": 1
       },
       "functions": {
@@ -25,7 +25,7 @@
         "missed": 0
       },
       "regions": {
-        "percent": 99.68,
+        "percent": 99.71,
         "missed": 1
       },
       "complete": false
@@ -47,16 +47,16 @@
     },
     "crates/socketio/src/client.rs": {
       "lines": {
-        "percent": 96.11,
-        "missed": 11
+        "percent": 96.04,
+        "missed": 13
       },
       "functions": {
-        "percent": 97.56,
-        "missed": 1
+        "percent": 94.54,
+        "missed": 3
       },
       "regions": {
-        "percent": 95.58,
-        "missed": 16
+        "percent": 94.68,
+        "missed": 23
       },
       "complete": false
     },
@@ -77,31 +77,31 @@
     },
     "crates/socketio/src/transport.rs": {
       "lines": {
-        "percent": 92.45,
-        "missed": 4
+        "percent": 93.93,
+        "missed": 6
       },
       "functions": {
-        "percent": 90.9,
+        "percent": 95.23,
         "missed": 1
       },
       "regions": {
-        "percent": 91.04,
-        "missed": 6
+        "percent": 93.61,
+        "missed": 9
       },
       "complete": false
     },
     "crates/turn/src/allocate.rs": {
       "lines": {
-        "percent": 77.14,
-        "missed": 40
+        "percent": 80.57,
+        "missed": 34
       },
       "functions": {
-        "percent": 71.42,
-        "missed": 4
+        "percent": 78.57,
+        "missed": 3
       },
       "regions": {
-        "percent": 75.8,
-        "missed": 45
+        "percent": 80.1,
+        "missed": 37
       },
       "complete": false
     },
@@ -135,6 +135,21 @@
       },
       "complete": false
     },
+    "crates/turn/src/control.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "complete": true
+    },
     "crates/turn/src/indication.rs": {
       "lines": {
         "percent": 97.24,
@@ -152,16 +167,16 @@
     },
     "crates/turn/src/message.rs": {
       "lines": {
-        "percent": 86.75,
-        "missed": 20
+        "percent": 88.07,
+        "missed": 18
       },
       "functions": {
         "percent": 94.44,
         "missed": 1
       },
       "regions": {
-        "percent": 87.8,
-        "missed": 25
+        "percent": 88.78,
+        "missed": 23
       },
       "complete": false
     },
@@ -182,18 +197,18 @@
     },
     "src/api.rs": {
       "lines": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.9,
+        "missed": 1
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.75,
+        "missed": 4
       },
-      "complete": true
+      "complete": false
     },
     "src/api_share.rs": {
       "lines": {
@@ -212,61 +227,91 @@
     },
     "src/archive.rs": {
       "lines": {
-        "percent": 99.89,
-        "missed": 2
+        "percent": 99.54,
+        "missed": 10
       },
       "functions": {
-        "percent": 99.56,
-        "missed": 1
+        "percent": 96.95,
+        "missed": 8
       },
       "regions": {
-        "percent": 99.88,
-        "missed": 4
+        "percent": 99.7,
+        "missed": 11
+      },
+      "complete": false
+    },
+    "src/clipboard.rs": {
+      "lines": {
+        "percent": 98.94,
+        "missed": 7
+      },
+      "functions": {
+        "percent": 98.29,
+        "missed": 2
+      },
+      "regions": {
+        "percent": 99.03,
+        "missed": 10
+      },
+      "complete": false
+    },
+    "src/clipboard/linux.rs": {
+      "lines": {
+        "percent": 85.38,
+        "missed": 83
+      },
+      "functions": {
+        "percent": 91.66,
+        "missed": 7
+      },
+      "regions": {
+        "percent": 87.94,
+        "missed": 91
       },
       "complete": false
     },
     "src/commands/check.rs": {
       "lines": {
-        "percent": 59.65,
-        "missed": 282
+        "percent": 91.59,
+        "missed": 113
       },
       "functions": {
-        "percent": 61.4,
-        "missed": 44
+        "percent": 92.85,
+        "missed": 16
       },
       "regions": {
-        "percent": 53.2,
-        "missed": 540
+        "percent": 87.84,
+        "missed": 264
       },
       "complete": false
     },
     "src/commands/display.rs": {
       "lines": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.24,
+        "missed": 4
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 98.89,
+        "missed": 10
       },
-      "complete": true
+      "complete": false
     },
     "src/commands/get.rs": {
       "lines": {
-        "percent": 98.11,
-        "missed": 44
+        "percent": 97.63,
+        "missed": 70
       },
       "functions": {
-        "percent": 92.02,
-        "missed": 24
+        "percent": 92.03,
+        "missed": 32
       },
       "regions": {
-        "percent": 97.49,
-        "missed": 91
+        "percent": 97.13,
+        "missed": 137
       },
       "complete": false
     },
@@ -302,18 +347,18 @@
     },
     "src/commands/log.rs": {
       "lines": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.46,
+        "missed": 2
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.24,
+        "missed": 4
       },
-      "complete": true
+      "complete": false
     },
     "src/commands/manage.rs": {
       "lines": {
@@ -325,53 +370,53 @@
         "missed": 0
       },
       "regions": {
-        "percent": 99.93,
+        "percent": 99.94,
         "missed": 1
       },
       "complete": false
     },
     "src/commands/mod.rs": {
       "lines": {
-        "percent": 100,
-        "missed": 0
+        "percent": 98.88,
+        "missed": 3
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 98.97,
+        "missed": 4
       },
-      "complete": true
+      "complete": false
     },
     "src/commands/p2p_stages.rs": {
       "lines": {
-        "percent": 98.31,
+        "percent": 98.38,
         "missed": 24
       },
       "functions": {
-        "percent": 98.48,
+        "percent": 98.54,
         "missed": 4
       },
       "regions": {
-        "percent": 98.61,
+        "percent": 98.67,
         "missed": 31
       },
       "complete": false
     },
     "src/commands/share.rs": {
       "lines": {
-        "percent": 95.73,
+        "percent": 96.14,
         "missed": 124
       },
       "functions": {
-        "percent": 88.42,
+        "percent": 89.64,
         "missed": 47
       },
       "regions": {
-        "percent": 94.61,
-        "missed": 250
+        "percent": 95.14,
+        "missed": 253
       },
       "complete": false
     },
@@ -392,61 +437,61 @@
     },
     "src/commands/sync_flow.rs": {
       "lines": {
-        "percent": 98.34,
-        "missed": 62
+        "percent": 98.42,
+        "missed": 69
       },
       "functions": {
         "percent": 98.16,
-        "missed": 9
+        "missed": 11
       },
       "regions": {
-        "percent": 97.41,
-        "missed": 145
+        "percent": 97.74,
+        "missed": 152
       },
       "complete": false
     },
     "src/commands/sync_tcp.rs": {
       "lines": {
-        "percent": 98.74,
+        "percent": 98.78,
         "missed": 17
       },
       "functions": {
-        "percent": 99.12,
+        "percent": 99.15,
         "missed": 2
       },
       "regions": {
-        "percent": 98.66,
+        "percent": 98.7,
         "missed": 31
       },
       "complete": false
     },
     "src/crypto.rs": {
       "lines": {
-        "percent": 99.91,
-        "missed": 1
+        "percent": 99.83,
+        "missed": 2
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 99.95,
-        "missed": 1
+        "percent": 99.91,
+        "missed": 2
       },
       "complete": false
     },
     "src/encryption_invariant.rs": {
       "lines": {
-        "percent": 99.78,
-        "missed": 8
+        "percent": 99.76,
+        "missed": 9
       },
       "functions": {
-        "percent": 99.69,
-        "missed": 2
+        "percent": 99.56,
+        "missed": 3
       },
       "regions": {
-        "percent": 99.86,
-        "missed": 9
+        "percent": 99.85,
+        "missed": 10
       },
       "complete": false
     },
@@ -475,10 +520,10 @@
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.91,
+        "missed": 2
       },
-      "complete": true
+      "complete": false
     },
     "src/get_route.rs": {
       "lines": {
@@ -497,31 +542,31 @@
     },
     "src/ids.rs": {
       "lines": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.75,
+        "missed": 1
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.71,
+        "missed": 2
       },
-      "complete": true
+      "complete": false
     },
     "src/local.rs": {
       "lines": {
-        "percent": 22.78,
-        "missed": 61
+        "percent": 91.48,
+        "missed": 4
       },
       "functions": {
-        "percent": 40,
-        "missed": 3
+        "percent": 100,
+        "missed": 0
       },
       "regions": {
-        "percent": 20.43,
-        "missed": 74
+        "percent": 83.05,
+        "missed": 10
       },
       "complete": false
     },
@@ -542,16 +587,16 @@
     },
     "src/main.rs": {
       "lines": {
-        "percent": 56.93,
-        "missed": 87
+        "percent": 89.61,
+        "missed": 48
       },
       "functions": {
-        "percent": 61.53,
+        "percent": 90.38,
         "missed": 5
       },
       "regions": {
-        "percent": 59.86,
-        "missed": 122
+        "percent": 92.89,
+        "missed": 60
       },
       "complete": false
     },
@@ -677,7 +722,7 @@
     },
     "src/retry.rs": {
       "lines": {
-        "percent": 38.09,
+        "percent": 74,
         "missed": 13
       },
       "functions": {
@@ -685,7 +730,7 @@
         "missed": 0
       },
       "regions": {
-        "percent": 37.03,
+        "percent": 77.02,
         "missed": 17
       },
       "complete": false
@@ -735,32 +780,47 @@
       },
       "complete": true
     },
+    "src/tls_provider.rs": {
+      "lines": {
+        "percent": 98.05,
+        "missed": 2
+      },
+      "functions": {
+        "percent": 93.75,
+        "missed": 1
+      },
+      "regions": {
+        "percent": 96.36,
+        "missed": 4
+      },
+      "complete": false
+    },
     "src/transfer/engine.rs": {
       "lines": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.82,
+        "missed": 2
       },
       "functions": {
         "percent": 100,
         "missed": 0
       },
       "regions": {
-        "percent": 100,
-        "missed": 0
+        "percent": 99.88,
+        "missed": 2
       },
-      "complete": true
+      "complete": false
     },
     "src/transfer/protocol.rs": {
       "lines": {
-        "percent": 99.72,
+        "percent": 99.73,
         "missed": 1
       },
       "functions": {
-        "percent": 97.14,
+        "percent": 97.36,
         "missed": 1
       },
       "regions": {
-        "percent": 99.63,
+        "percent": 99.65,
         "missed": 2
       },
       "complete": false
@@ -782,106 +842,106 @@
     },
     "src/webrtc/event_loop.rs": {
       "lines": {
-        "percent": 87.52,
-        "missed": 77
+        "percent": 95.11,
+        "missed": 67
       },
       "functions": {
-        "percent": 97.33,
-        "missed": 2
+        "percent": 98,
+        "missed": 4
       },
       "regions": {
-        "percent": 89.33,
-        "missed": 88
+        "percent": 96.34,
+        "missed": 78
       },
       "complete": false
     },
     "src/webrtc/ice_log.rs": {
       "lines": {
-        "percent": 97.87,
-        "missed": 5
-      },
-      "functions": {
-        "percent": 94.44,
+        "percent": 99.24,
         "missed": 2
       },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
       "regions": {
-        "percent": 97.57,
-        "missed": 7
+        "percent": 99.1,
+        "missed": 3
       },
       "complete": false
     },
     "src/webrtc/mod.rs": {
       "lines": {
-        "percent": 74.19,
-        "missed": 40
+        "percent": 95.73,
+        "missed": 9
       },
       "functions": {
-        "percent": 85.71,
-        "missed": 4
+        "percent": 96.87,
+        "missed": 1
       },
       "regions": {
-        "percent": 71.35,
-        "missed": 55
+        "percent": 93.49,
+        "missed": 19
       },
       "complete": false
     },
     "src/webrtc/net.rs": {
       "lines": {
-        "percent": 83.49,
-        "missed": 17
+        "percent": 92.42,
+        "missed": 15
       },
       "functions": {
-        "percent": 90.9,
-        "missed": 2
+        "percent": 96.77,
+        "missed": 1
       },
       "regions": {
-        "percent": 89.01,
-        "missed": 20
+        "percent": 96.32,
+        "missed": 19
       },
       "complete": false
     },
     "src/webrtc/receiver.rs": {
       "lines": {
-        "percent": 89.53,
-        "missed": 18
+        "percent": 95.34,
+        "missed": 8
       },
       "functions": {
-        "percent": 82.92,
-        "missed": 7
+        "percent": 87.8,
+        "missed": 5
       },
       "regions": {
-        "percent": 86.76,
-        "missed": 27
+        "percent": 92.19,
+        "missed": 16
       },
       "complete": false
     },
     "src/webrtc/sender.rs": {
       "lines": {
-        "percent": 95.75,
-        "missed": 12
+        "percent": 97.68,
+        "missed": 8
       },
       "functions": {
-        "percent": 92.98,
-        "missed": 4
+        "percent": 96.82,
+        "missed": 2
       },
       "regions": {
-        "percent": 95.76,
-        "missed": 18
+        "percent": 97.52,
+        "missed": 13
       },
       "complete": false
     },
     "src/webrtc/turn.rs": {
       "lines": {
-        "percent": 12.65,
-        "missed": 145
+        "percent": 84.21,
+        "missed": 30
       },
       "functions": {
-        "percent": 31.25,
-        "missed": 11
+        "percent": 83.87,
+        "missed": 5
       },
       "regions": {
-        "percent": 12.62,
-        "missed": 180
+        "percent": 83.44,
+        "missed": 49
       },
       "complete": false
     }
@@ -894,10 +954,15 @@
     "crates/turn/tests/rfc5769.rs": "Integration-test file (byte-exact RFC 5769 vectors): it is test code, and llvm-cov does not report integration-test sources as measured files.",
     "crates/turn/tests/turn_control.rs": "Integration-test file (the TURN control machine `crates/turn/src/control.rs` driven with a fake clock, task 288): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the lines of `control.rs`.",
     "src/p2p/mod.rs": "Only `pub mod` declarations; no executable code, so llvm-cov reports no counts for it.",
-    "src/safe_dir/windows.rs": "The Windows half of `safe_dir` (task 170 part C): `cfg(windows)` code, not compiled on the Mac that measures coverage, so llvm-cov reports no counts for it. It is compiled by `cargo check --offline [--tests] --target x86_64-pc-windows-gnu` and has never been run; its tests run only with `cargo test` on Windows.",
+    "src/safe_dir/windows.rs": "The Windows half of `safe_dir` (task 170 part C): `cfg(windows)` code, not compiled where coverage is measured (Linux), so llvm-cov reports no counts for it. It is compiled by `cargo check --offline [--tests] --target x86_64-pc-windows-gnu` and has never been run; its tests run only with `cargo test` on Windows.",
     "src/transfer/mod.rs": "Only `pub mod` declarations (plus doc comments); no executable code, so llvm-cov reports no counts for it.",
+    "src/webrtc/relay_tests.rs": "Test module in a file of its own (`#[cfg(test)] mod relay_tests`: two relay-only sessions connected through a fake TURN server on 127.0.0.1, task 311): it is test code, and cargo llvm-cov leaves out files named `*_tests.rs` by default.",
+    "tests/clipboard_args.rs": "Integration-test file (the real `nullseal` binary's `share --clipboard` and `get --clipboard` in calls that reach no clipboard, tasks 319 to 321): it is test code, and llvm-cov does not report integration-test sources as measured files.",
     "tests/get_share.rs": "Integration-test file (the real `nullseal` binary's `get` against a local fake core, task 120): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the lines `main.rs` gained.",
     "tests/local_tcp.rs": "Integration-test file (the real `nullseal` binary, `share --local` against `get --local` on 127.0.0.1, task 128): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the `--local` glue lines of `share.rs` and `get.rs` (the version check on each side, the data listener and the announcement).",
-    "tests/received_names.rs": "Integration-test file (the real `nullseal` binary's `get` against a local fake core that names the file, task 144): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what proves, end to end, that a received name that is not one plain name is refused before anything is written."
+    "tests/received_names.rs": "Integration-test file (the real `nullseal` binary's `get` against a local fake core that names the file, task 144): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what proves, end to end, that a received name that is not one plain name is refused before anything is written.",
+    "tests/share_order.rs": "Integration-test file (the real `nullseal` binary: a wrong `share` call is refused before the password is asked, task 337): it is test code, and llvm-cov does not report integration-test sources as measured files.",
+    "tests/share_pipe.rs": "Integration-test file (the real `nullseal` binary, `share --pipe` against a fake core on 127.0.0.1, task 299): it is test code, and llvm-cov does not report integration-test sources as measured files.",
+    "tests/share_pwd.rs": "Integration-test file (the real `nullseal` binary, `share --pwd` against a fake core on 127.0.0.1, task 246): it is test code, and llvm-cov does not report integration-test sources as measured files."
   }
 }

@@ -1914,6 +1914,11 @@ fn parse_ttl(ttl: Option<&str>) -> Result<Ttl> {
     Ok(Ttl::Seconds(secs))
 }
 
+/// The form of an upload's `-T`, before anything is read or asked for.
+pub fn check_ttl_form(ttl: Option<&str>) -> Result<()> {
+    parse_ttl(ttl).map(drop)
+}
+
 fn expires_at(ttl_secs: u64) -> String {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
