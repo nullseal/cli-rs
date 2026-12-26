@@ -74,6 +74,9 @@ pub enum Kind {
     Text,
     Password,
     File { filename: String, mime_type: String },
+    /// A web clip (task 364): the content is the container `NSC1` (`crate::clip`). The CLI opens
+    /// such a share and never makes one.
+    Html,
 }
 
 impl Kind {
@@ -83,6 +86,7 @@ impl Kind {
             Kind::Text => "text",
             Kind::Password => "password",
             Kind::File { .. } => "file",
+            Kind::Html => "html",
         }
     }
 
@@ -156,7 +160,7 @@ fn header_bytes(kind: &Kind, share_id: &str) -> Result<Vec<u8>, EnvelopeError> {
             }
             Some((filename.as_str(), mime_type.as_str()))
         }
-        Kind::Text | Kind::Password => None,
+        Kind::Text | Kind::Password | Kind::Html => None,
     };
     let header = HeaderOut {
         content_type: kind.content_type(),
@@ -244,6 +248,7 @@ pub fn open(plaintext: &[u8], compared_id: &str) -> Result<Opened, EnvelopeError
     let kind = match (parsed.content_type.as_str(), parsed.filename, parsed.mime_type) {
         ("text", None, None) => Kind::Text,
         ("password", None, None) => Kind::Password,
+        ("html", None, None) => Kind::Html,
         ("file", Some(filename), Some(mime_type)) if !filename.is_empty() && !mime_type.is_empty() => {
             Kind::File { filename, mime_type }
         }
@@ -267,8 +272,8 @@ impl Opened {
                 clear_content_type == "file" && filename == clear_name && mime_type == clear_mime
             }
             (Kind::File { .. }, None) => false,
-            (Kind::Text | Kind::Password, None) => clear_content_type == self.kind.content_type(),
-            (Kind::Text | Kind::Password, Some(_)) => false,
+            (Kind::Text | Kind::Password | Kind::Html, None) => clear_content_type == self.kind.content_type(),
+            (Kind::Text | Kind::Password | Kind::Html, Some(_)) => false,
         };
         if same {
             Ok(())

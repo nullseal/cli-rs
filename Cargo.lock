@@ -1504,6 +1504,7 @@ dependencies = [
  "pbkdf2",
  "qr2term",
  "rand 0.10.5",
+ "regex",
  "reqwest",
  "rpassword",
  "rustix 1.1.6",

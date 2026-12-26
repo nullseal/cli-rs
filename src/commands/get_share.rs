@@ -88,6 +88,11 @@ pub async fn open(
     let sealed = envelope::open(&decrypted, share_id)?;
     let clear_file = opened.file_metadata.as_ref().map(|fm| (fm.filename.as_str(), fm.mime_type.as_str()));
     sealed.check_against(&opened.content_type, clear_file)?;
+    // Task 364: a web clip whose container is refused ends here as a damaged share does, before
+    // anything says it was opened.
+    if sealed.kind == Kind::Html {
+        crate::clip::read(&sealed.body)?;
+    }
     super::display::status(&format!("Decrypted successfully ({})", super::format_size(sealed.body.len())));
 
     Ok(OpenedContent { content: sealed.body, kind: sealed.kind })
@@ -898,7 +903,7 @@ mod tests {
 
     // ── Task 364: a web clip (`html` share) ──────────────────────────────
 
-    use crate::clip::tests::open_bodies;
+    use crate::clip::tests::{container_of, html_core, html_plaintext, open_bodies, VECTORS_JSON};
 
     fn out_dir() -> (tempfile::TempDir, String) {
         let out = tempfile::tempdir().unwrap();
@@ -999,6 +1004,43 @@ mod tests {
         assert!(shown.starts_with("server returned HTTP 409"), "{shown}");
         assert_eq!(open_bodies(&server).await.len(), 2);
         assert!(files_in(out.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_on_an_html_share_is_answered_as_on_any_share() {
+        let server = html_core(ID, "another password", &crate::clip::tests::container(b"<p>x</p>", &[])).await;
+        let (_out, dir) = out_dir();
+        assert_eq!(get_from(&server, ID, &dir).await.0.unwrap_err().to_string(), "Wrong password. Try again in 5 seconds.");
+        assert_eq!(open_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_broken_vector_is_refused_as_damaged_and_nothing_is_written_or_said() {
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        for case in vectors["broken"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let server = html_core(ID, PASSWORD, &container_of(case)).await;
+            let (out, dir) = out_dir();
+            let _normal = crate::commands::log::hold_normal_mode();
+            let _ = (log_captured(), display_captured());
+            let (result, printed) = get_from(&server, ID, &dir).await;
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<EnvelopeError>(),
+                Some(&EnvelopeError::Damaged),
+                "{name}"
+            );
+            assert!(files_in(out.path()).is_empty(), "{name}: written");
+            assert!(printed.is_empty(), "{name}");
+            let shown = [log_captured(), display_captured()].concat().join("\n");
+            assert!(!shown.contains("Decrypted successfully") && !shown.contains("Saved"), "{name}: {shown}");
+        }
+    }
+
+    /// A clip whose sealed header says `html` but whose clear type is another is refused as changed.
+    #[tokio::test]
+    async fn a_clip_the_server_reports_as_another_type_is_refused_as_changed() {
+        let share = sealed_as(text("text", "x"), html_plaintext(ID, &crate::clip::tests::container(b"<p>x</p>", &[])));
+        refused_with(&share, EnvelopeError::Changed, "html reported as text").await;
     }
 
     // ── The leak canary ──────────────────────────────────────────────────

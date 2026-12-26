@@ -503,6 +503,11 @@ fn deliver(
         return Ok(());
     }
 
+    if *kind == crate::envelope::Kind::Html {
+        // Nothing of a clip is ever printed; this step does not save one yet.
+        bail!(crate::envelope::EnvelopeError::Damaged);
+    }
+
     log(std::str::from_utf8(decrypted).unwrap_or("(binary data)"));
     Ok(())
 }
