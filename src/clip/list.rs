@@ -1,6 +1,7 @@
 //! The allow list (contract sections 3 to 5), read from the embedded copy of the leader's
 //! `allow-list.json`. The lists, the numbers and the pattern are written there and nowhere here.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -9,8 +10,68 @@ use serde::{Deserialize, Deserializer};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AllowList {
+    pub elements: Elements,
+    /// Element, then attribute, then the rule its value must satisfy.
+    pub attributes: HashMap<String, HashMap<String, Rule>>,
+    pub required_attributes: HashMap<String, Required>,
+    pub rules: Rules,
     pub image_types: Vec<ImageType>,
     pub limits: Limits,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Elements {
+    pub keep: Vec<String>,
+    pub remove_with_content: Vec<String>,
+}
+
+/// The name of a value rule. A name this build does not know fails the reading of the list.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Rule {
+    AnyText,
+    WebUrl,
+    ImageRef,
+    Span,
+}
+
+/// What an element without this attribute becomes: the text of `text_attribute`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Required {
+    pub attribute: String,
+    pub text_attribute: String,
+}
+
+/// The numbers and strings of the value rules. Their yes-or-no parts (no leading zero, no user name, …)
+/// are what the cleaner does; a test holds the list to them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Rules {
+    pub web_url: WebUrl,
+    pub image_ref: ImageRef,
+    pub span: Span,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WebUrl {
+    pub schemes: Vec<String>,
+    pub scheme_followed_by: String,
+    pub max_length: usize,
+    pub forbidden_code_point_ranges: Vec<[u32; 2]>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ImageRef {
+    pub prefix: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Span {
+    pub min: u64,
+    pub max: u64,
 }
 
 /// An image type, known by its first bytes only: any of `any_of`, each a list of runs that must all

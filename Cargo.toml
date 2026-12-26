@@ -53,6 +53,9 @@ anyhow    = "1"
 rpassword = "7"
 qr2term = "0.3.3"
 
+# Task 364: a web clip (`html` share) is cleaned before `get` saves it. Pinned: how `ammonia` parses
+# and writes a fragment was tried on 4.2.7 (tasks 357, 359), so a new version is tried again first.
+ammonia = "=4.2.7"
 # Task 364: the one rule of the web clip's allow list that is written as a pattern. Already in
 # Cargo.lock, so no package is added.
 regex = "1"
