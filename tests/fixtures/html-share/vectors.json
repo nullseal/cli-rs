@@ -1,0 +1,449 @@
+{
+ "about": "Containers of the html share type (CONTRACT.md section 3). valid: a reader must get expect. broken: a reader must refuse; refusal is a short name for the reason, and a test need not use it. recipe: the fragment is head, then fill count times, then tail; images are count copies of hex; lay them out as the contract says and compare with containerSha256. cleaned: what a client shows, under the compare of fragments.json. The password, salts and IV of sealed are test data only and are never used for anything real.",
+ "valid": [
+  {
+   "name": "fragment_only",
+   "why": "no image; letters outside ASCII",
+   "hex": "4e5343310000002000003c703e58696e206368c3a06f2c20e697a5e69cace8aa9e20f09f98803c2f703e",
+   "expect": {
+    "fragment": "<p>Xin chào, 日本語 😀</p>",
+    "imageCount": 0,
+    "images": []
+   }
+  },
+  {
+   "name": "one_png",
+   "why": "one image whose first bytes are png",
+   "hex": "4e534331000000240001000000443c703e3c696d67207372633d22696d6167653a302220616c743d22706e67223e3c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"png\"></p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 68,
+      "type": "png",
+      "sha256": "33dbcce0b70b5ba930a373185d45073ac75b610bfb92cca21a488d1da234d93d"
+     }
+    ]
+   }
+  },
+  {
+   "name": "one_jpeg",
+   "why": "one image whose first bytes are jpeg",
+   "hex": "4e534331000000250001000000163c703e3c696d67207372633d22696d6167653a302220616c743d226a706567223e3c2f703effd8ffe000104a46494600010100000100010000ffd9",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"jpeg\"></p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 22,
+      "type": "jpeg",
+      "sha256": "d20f6ffd523b78a86cd2f916fa34af5d1918d75f7b142237c752ad6b254213ab"
+     }
+    ]
+   }
+  },
+  {
+   "name": "one_gif87a",
+   "why": "one image whose first bytes are gif87a",
+   "hex": "4e534331000000270001000000223c703e3c696d67207372633d22696d6167653a302220616c743d22676966383761223e3c2f703e47494638376101000100800000000000ffffff2c000000000100010000020144003b",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"gif87a\"></p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 34,
+      "type": "gif",
+      "sha256": "86e6bc1ddde321e62a338b22e2580bf00cb2853539f92dfa39c3d3c280b0418c"
+     }
+    ]
+   }
+  },
+  {
+   "name": "one_gif89a",
+   "why": "one image whose first bytes are gif89a",
+   "hex": "4e534331000000270001000000223c703e3c696d67207372633d22696d6167653a302220616c743d22676966383961223e3c2f703e47494638396101000100800000000000ffffff2c000000000100010000020144003b",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"gif89a\"></p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 34,
+      "type": "gif",
+      "sha256": "1567dfbeaa726933c5eea089948f699d89ce66884c2d3fc835ff489d72c71c7f"
+     }
+    ]
+   }
+  },
+  {
+   "name": "one_webp",
+   "why": "one image whose first bytes are webp",
+   "hex": "4e534331000000250001000000223c703e3c696d67207372633d22696d6167653a302220616c743d2277656270223e3c2f703e524946461a000000574542505650384c0d0000002f00000010071011118888fe0700",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"webp\"></p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 34,
+      "type": "webp",
+      "sha256": "86be52bdb7547413cafb3ed175a806a798c65de98b40849e0b974c47d187de65"
+     }
+    ]
+   }
+  },
+  {
+   "name": "images_out_of_order",
+   "why": "three images used out of order, one of them twice",
+   "hex": "4e5343310000007900030000004400000016000000223c703e3c696d67207372633d22696d6167653a322220616c743d2263223e3c696d67207372633d22696d6167653a302220616c743d2261223e3c696d67207372633d22696d6167653a312220616c743d2262223e3c696d67207372633d22696d6167653a302220616c743d226120616761696e223e3c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082ffd8ffe000104a46494600010100000100010000ffd947494638396101000100800000000000ffffff2c000000000100010000020144003b",
+   "expect": {
+    "fragment": "<p><img src=\"image:2\" alt=\"c\"><img src=\"image:0\" alt=\"a\"><img src=\"image:1\" alt=\"b\"><img src=\"image:0\" alt=\"a again\"></p>",
+    "imageCount": 3,
+    "images": [
+     {
+      "size": 68,
+      "type": "png",
+      "sha256": "33dbcce0b70b5ba930a373185d45073ac75b610bfb92cca21a488d1da234d93d"
+     },
+     {
+      "size": 22,
+      "type": "jpeg",
+      "sha256": "d20f6ffd523b78a86cd2f916fa34af5d1918d75f7b142237c752ad6b254213ab"
+     },
+     {
+      "size": 34,
+      "type": "gif",
+      "sha256": "1567dfbeaa726933c5eea089948f699d89ce66884c2d3fc835ff489d72c71c7f"
+     }
+    ]
+   }
+  },
+  {
+   "name": "image_not_named",
+   "why": "an image that no img names",
+   "hex": "4e534331000000160001000000443c703e6e6f207069637475726520686572653c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082",
+   "expect": {
+    "fragment": "<p>no picture here</p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 68,
+      "type": "png",
+      "sha256": "33dbcce0b70b5ba930a373185d45073ac75b610bfb92cca21a488d1da234d93d"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fragment_at_limit",
+   "why": "a fragment of exactly 1,048,576 bytes",
+   "recipe": {
+    "fragment": {
+     "head": "<p>",
+     "fill": "a",
+     "count": 1048569,
+     "tail": "</p>"
+    },
+    "images": {
+     "count": 0,
+     "hex": ""
+    }
+   },
+   "containerBytes": 1048586,
+   "containerSha256": "960cd597dde97c9704fcbb32351c82b846c38e8df34a768af3c6fc3cd9606858",
+   "expect": {
+    "fragmentBytes": 1048576,
+    "fragmentSha256": "8a5ac341694adbb5c1ec6ca0ed0cebf0ea8c648b0504f78295ff29db3091ff9d",
+    "imageCount": 0
+   }
+  },
+  {
+   "name": "images_at_limit",
+   "why": "exactly 200 images",
+   "recipe": {
+    "fragment": {
+     "head": "<p>",
+     "fill": "a",
+     "count": 1,
+     "tail": "</p>"
+    },
+    "images": {
+     "count": 200,
+     "hex": "89504e470d0a1a0a"
+    }
+   },
+   "containerBytes": 2418,
+   "containerSha256": "649d87fc2e0f535a40920d6055a86c7ae266fee4c7cc8820a92f8c46b93320de",
+   "expect": {
+    "fragmentBytes": 8,
+    "fragmentSha256": "df5ddd75e1e0e3fee2eb4c4d7a160f2673560df8afb145ba651b43f100c0dc57",
+    "imageCount": 200,
+    "eachImage": {
+     "size": 8,
+     "type": "png",
+     "sha256": "4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6"
+    }
+   }
+  },
+  {
+   "name": "less_than_at_limit",
+   "why": "a fragment with exactly 50,000 less-than signs",
+   "recipe": {
+    "fragment": {
+     "head": "",
+     "fill": "<",
+     "count": 50000,
+     "tail": ""
+    },
+    "images": {
+     "count": 0,
+     "hex": ""
+    }
+   },
+   "containerBytes": 50010,
+   "containerSha256": "14edd4197012e3fbe01c2eb7109e9452ebce697c0db815f422a94b3082fbdbe5",
+   "expect": {
+    "fragmentBytes": 50000,
+    "fragmentSha256": "0cc84d98ed96b219a8d8d008d0a378b279bd9597749b27835b8fb17ab24df4fd",
+    "imageCount": 0
+   }
+  },
+  {
+   "name": "formatting_at_limit",
+   "why": "exactly 10 formatting start tags with an attribute",
+   "hex": "4e5343310000003200003c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e",
+   "expect": {
+    "fragment": "<b x><b x><b x><b x><b x><b x><b x><b x><b x><b x>",
+    "imageCount": 0,
+    "images": []
+   }
+  },
+  {
+   "name": "unknown_image_types",
+   "why": "accepted by the reader; a client shows none of these images",
+   "hex": "4e5343310000006200030000001e0000000c000000073c703e3c696d67207372633d22696d6167653a302220616c743d226269746d6170223e3c696d67207372633d22696d6167653a312220616c743d2277617665223e3c696d67207372633d22696d6167653a322220616c743d22637574223e3c2f703e424d1e000000000000001a0000000c00000001000100010018000000000052494646040000005741564589504e470d0a1a",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"bitmap\"><img src=\"image:1\" alt=\"wave\"><img src=\"image:2\" alt=\"cut\"></p>",
+    "imageCount": 3,
+    "images": [
+     {
+      "size": 30,
+      "type": null,
+      "sha256": "84b27a61e95db70b973ab78606eebdbed9a3a2000bf3549c39b6eb7f7db90c8a"
+     },
+     {
+      "size": 12,
+      "type": null,
+      "sha256": "1fe5a351bf0314c8a1840b023fd1e4cab3f0f123468940c241bd7bf20e989ab8"
+     },
+     {
+      "size": 7,
+      "type": null,
+      "sha256": "214246cd551e66de7b92c04e55355d0b3751adc15ee8ecc4066e0e9a7c9d3599"
+     }
+    ],
+    "cleaned": "<p>bitmapwavecut</p>"
+   }
+  },
+  {
+   "name": "svg_image",
+   "why": "accepted by the reader; a client does not show an SVG",
+   "hex": "4e534331000000280001000000133c703e3c696d67207372633d22696d6167653a302220616c743d2264726177696e67223e3c2f703e3c737667206f6e6c6f61643d22782829222f3e",
+   "expect": {
+    "fragment": "<p><img src=\"image:0\" alt=\"drawing\"></p>",
+    "imageCount": 1,
+    "images": [
+     {
+      "size": 19,
+      "type": null,
+      "sha256": "ec7281277415db5f6ffd1c77a9f08b01c2496f7c8761a2b5568719f59c21387c"
+     }
+    ],
+    "cleaned": "<p>drawing</p>"
+   }
+  }
+ ],
+ "broken": [
+  {
+   "name": "empty_body",
+   "refusal": "truncated",
+   "reason": "no bytes at all",
+   "hex": ""
+  },
+  {
+   "name": "cut_in_magic",
+   "refusal": "truncated",
+   "reason": "three bytes",
+   "hex": "4e5343"
+  },
+  {
+   "name": "cut_in_header",
+   "refusal": "truncated",
+   "reason": "the header ends before N",
+   "hex": "4e5343310000000800"
+  },
+  {
+   "name": "cut_in_sizes",
+   "refusal": "truncated",
+   "reason": "the size table ends early",
+   "hex": "4e5343310000000800010000"
+  },
+  {
+   "name": "wrong_magic",
+   "refusal": "magic",
+   "reason": "the first four bytes are not NSC1",
+   "hex": "4e534332000000080001000000443c703e783c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082"
+  },
+  {
+   "name": "fragment_length_zero",
+   "refusal": "fragment_length",
+   "reason": "F is 0",
+   "hex": "4e5343310000000000010000004489504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082"
+  },
+  {
+   "name": "fragment_above_limit",
+   "refusal": "fragment_length",
+   "reason": "F is 1,048,577",
+   "recipe": {
+    "fragment": {
+     "head": "<p>",
+     "fill": "a",
+     "count": 1048570,
+     "tail": "</p>"
+    },
+    "images": {
+     "count": 0,
+     "hex": ""
+    }
+   },
+   "containerBytes": 1048587,
+   "containerSha256": "0a96e8812fa065a777db188e47e95b2f47c9b56291ff2f4a04b9f0bd164a4fd8"
+  },
+  {
+   "name": "too_many_images",
+   "refusal": "image_count",
+   "reason": "N is 201",
+   "recipe": {
+    "fragment": {
+     "head": "<p>",
+     "fill": "a",
+     "count": 1,
+     "tail": "</p>"
+    },
+    "images": {
+     "count": 201,
+     "hex": "89504e470d0a1a0a"
+    }
+   },
+   "containerBytes": 2430,
+   "containerSha256": "b0a54a2115f0172b206d233d6d38cbfa51c6a82d082a6a3853ba067086d74f5b"
+  },
+  {
+   "name": "image_size_zero",
+   "refusal": "image_size",
+   "reason": "one size is 0",
+   "hex": "4e53433100000008000200000044000000003c703e783c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082"
+  },
+  {
+   "name": "total_one_byte_short",
+   "refusal": "total",
+   "reason": "the body lacks its last byte",
+   "hex": "4e534331000000080001000000443c703e783c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae4260"
+  },
+  {
+   "name": "total_one_byte_long",
+   "refusal": "total",
+   "reason": "one byte after the last image",
+   "hex": "4e534331000000080001000000443c703e783c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae42608200"
+  },
+  {
+   "name": "sizes_overflow_32_bits",
+   "refusal": "total",
+   "reason": "the sizes add up past 32 bits",
+   "hex": "4e534331000000080002ffffffff000000453c703e783c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae426082"
+  },
+  {
+   "name": "fragment_not_utf8",
+   "refusal": "utf8",
+   "reason": "a byte that no UTF-8 text holds",
+   "hex": "4e5343310000000800003c703eff3c2f703e"
+  },
+  {
+   "name": "fragment_surrogate",
+   "refusal": "utf8",
+   "reason": "an encoded surrogate",
+   "hex": "4e534331000000030000eda080"
+  },
+  {
+   "name": "fragment_cut_character",
+   "refusal": "utf8",
+   "reason": "F ends inside a character",
+   "hex": "4e53433100000001000100000001c3a9"
+  },
+  {
+   "name": "byte_order_mark",
+   "refusal": "byte_order_mark",
+   "reason": "the fragment begins with a byte order mark",
+   "hex": "4e5343310000000b0000efbbbf3c703e783c2f703e"
+  },
+  {
+   "name": "too_many_formatting",
+   "refusal": "formatting_tags",
+   "reason": "11 formatting start tags with an attribute",
+   "hex": "4e5343310000003700003c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e3c6220783e"
+  },
+  {
+   "name": "too_many_less_than",
+   "refusal": "less_than_count",
+   "reason": "50,001 less-than signs",
+   "recipe": {
+    "fragment": {
+     "head": "",
+     "fill": "<",
+     "count": 50001,
+     "tail": ""
+    },
+    "images": {
+     "count": 0,
+     "hex": ""
+    }
+   },
+   "containerBytes": 50011,
+   "containerSha256": "2c3ce81d8eb50d2d0a92bec61e1090b167272aca824092745166821087e5f5b6"
+  }
+ ],
+ "sealed": {
+  "password": "testpassword",
+  "iterations": 250000,
+  "saltB64": "AAECAwQFBgcICQoLDA0ODw==",
+  "ivB64": "AAECAwQFBgcICQoL",
+  "proofSaltB64": "EBESExQVFhcYGRobHB0eHw==",
+  "proof": "181dedfa21928b8db36c36c7f2afb74c2ebf27fda353aa899f2bb04f16ea7265",
+  "shareId": "k7m3q9x2",
+  "contentType": "html",
+  "headerJson": "{\"contentType\":\"html\",\"shareId\":\"k7m3q9x2\"}",
+  "plaintextHex": "4e534831002b7b22636f6e74656e7454797065223a2268746d6c222c2273686172654964223a226b376d3371397832227d4e534331000000f500030000004400000022000000133c68313e436c69703c2f68313e3c703e3c6120687265663d2268747470733a2f2f6578616d706c652e746573742f70616765223e68747470733a2f2f6578616d706c652e746573742f706167653c2f613e3c2f703e3c70206f6e636c69636b3d22782829223e58696e206368c3a06f3c7363726970743e7828293c2f7363726970743e3c2f703e3c703e3c696d67207372633d22696d6167653a312220616c743d227365636f6e64223e203c696d67207372633d22696d6167653a302220616c743d226669727374223e203c696d67207372633d22696d6167653a322220616c743d226e6f7420616e20696d616765223e3c2f703e89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3d9d90000000049454e44ae42608247494638396101000100800000000000ffffff2c000000000100010000020144003b3c737667206f6e6c6f61643d22782829222f3e",
+  "encryptedPayloadB64": "999z+5XQMlT2gwLe2Z/ot4TwDLCphMqL9NzKfsJBQEoGcH79I0niyVItNv6VqOWMBtI4QJx3qim9s1K2qb5woKxSxqlrcC/7zfEdA4FLqxmUX+ktT8k/cf6gmmut5BB7Jqwc33YAAlzoBwK5MTPfdeuxKODwGcaID9CQ1V3GC1LOiwZLt50JhU/mg4nx2eudexCkmBFPlb7r8/63LEZOUK3fAwaaXwSGm9b4vxESws5Up0K5lYiSZ+Fgp0jYvWXSVG9T8Imx2A43UmBXE2TWXrhCXhKI8d1hs3l8fgbD4XPqujWUrJPvRFyFSeF/JbDWzO6itwcx6MTEBBH/bIfH/pRfbR1V9bG3/eJ8W+4AXYWLHwFof625TVlPtKUMyrHW3+YoC+ILHizaG2QHllkIesslbCPO45IOgmzjV46Uwk1L4heGX2rmP9cehfPVM0v0q/WSdbGPu63g0xZXNZ1ylxPA+N0BFUzBrexIrgAIG6wIDXW6bZqG3PR3s4uP4QDccZCQUF3wAMPkcPtnBZn63QW90LJ/HIxn03fC1WPhMItL/FU58PxXVdtGeC5T+32uuc8kOenBFTwSdOKr5g4dOx380+Ee",
+  "expect": {
+   "fragment": "<h1>Clip</h1><p><a href=\"https://example.test/page\">https://example.test/page</a></p><p onclick=\"x()\">Xin chào<script>x()</script></p><p><img src=\"image:1\" alt=\"second\"> <img src=\"image:0\" alt=\"first\"> <img src=\"image:2\" alt=\"not an image\"></p>",
+   "imageCount": 3,
+   "images": [
+    {
+     "size": 68,
+     "type": "png",
+     "sha256": "33dbcce0b70b5ba930a373185d45073ac75b610bfb92cca21a488d1da234d93d"
+    },
+    {
+     "size": 34,
+     "type": "gif",
+     "sha256": "1567dfbeaa726933c5eea089948f699d89ce66884c2d3fc835ff489d72c71c7f"
+    },
+    {
+     "size": 19,
+     "type": null,
+     "sha256": "ec7281277415db5f6ffd1c77a9f08b01c2496f7c8761a2b5568719f59c21387c"
+    }
+   ],
+   "cleaned": "<h1>Clip</h1><p><a href=\"https://example.test/page\">https://example.test/page</a></p><p>Xin chào</p><p><img src=\"image:1\" alt=\"second\"> <img src=\"image:0\" alt=\"first\"> not an image</p>"
+  }
+ }
+}

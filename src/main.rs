@@ -5,6 +5,7 @@ mod answers;
 mod api;
 mod api_share;
 mod archive;
+mod clip;
 mod clipboard;
 mod commands;
 mod crypto;

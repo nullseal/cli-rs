@@ -1,0 +1,51 @@
+{
+  "about": "What a cleaner of the html share type lets through: CONTRACT.md sections 3, 4 and 5 as data. Every element name not listed in keep or removeWithContent is taken away and its content kept. Comments, processing instructions and doctype are removed. Attribute values are judged as parsed, before any trimming.",
+  "elements": {
+    "keep": ["h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "hr", "blockquote", "pre", "code", "ul", "ol", "li", "dl", "dt", "dd", "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "a", "img", "figure", "figcaption", "strong", "b", "em", "i", "u", "s", "sub", "sup", "mark", "small"],
+    "removeWithContent": ["script", "style", "iframe", "object", "embed", "noscript", "template", "svg", "math", "head", "title", "textarea", "select", "option", "optgroup", "datalist", "button", "input", "audio", "video", "canvas", "applet", "frameset", "noframes", "noembed", "xmp", "plaintext", "dialog", "link", "meta", "base", "param", "map", "area"]
+  },
+  "attributes": {
+    "a": { "href": "webUrl", "title": "anyText" },
+    "img": { "src": "imageRef", "alt": "anyText", "title": "anyText" },
+    "td": { "colspan": "span", "rowspan": "span" },
+    "th": { "colspan": "span", "rowspan": "span" }
+  },
+  "requiredAttributes": {
+    "img": { "attribute": "src", "otherwise": "removeElementAndKeepText", "textAttribute": "alt" }
+  },
+  "rules": {
+    "anyText": {},
+    "webUrl": {
+      "schemes": ["http", "https"],
+      "schemeFollowedBy": "://",
+      "schemeAnyCase": true,
+      "maxLength": 2048,
+      "lengthUnit": "codePoints",
+      "forbiddenCodePointRanges": [[0, 32], [92, 92], [127, 159]],
+      "mustParseAsWhatwgUrl": true,
+      "userNameOrPassword": false
+    },
+    "imageRef": {
+      "prefix": "image:",
+      "number": "decimal",
+      "leadingZeros": false,
+      "belowImageCount": true,
+      "imageTypeMustBeKnown": true
+    },
+    "span": { "digitsOnly": true, "leadingZeros": false, "min": 1, "max": 999 }
+  },
+  "imageTypes": [
+    { "type": "png", "anyOf": [[{ "offset": 0, "hex": "89504e470d0a1a0a" }]] },
+    { "type": "jpeg", "anyOf": [[{ "offset": 0, "hex": "ffd8ff" }]] },
+    { "type": "gif", "anyOf": [[{ "offset": 0, "hex": "474946383761" }], [{ "offset": 0, "hex": "474946383961" }]] },
+    { "type": "webp", "anyOf": [[{ "offset": 0, "hex": "52494646" }, { "offset": 8, "hex": "57454250" }]] }
+  ],
+  "limits": {
+    "fragmentBytes": 1048576,
+    "images": 200,
+    "lessThanSigns": 50000,
+    "formattingTagsWithAttributes": 10,
+    "formattingTagPattern": "<(b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)[\\t\\n\\f\\r /]",
+    "formattingTagPatternCase": "asciiAnyCase"
+  }
+}
