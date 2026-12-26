@@ -419,6 +419,17 @@ fn the_inputs_of_review_359_that_exhaust_a_parser_are_refused_before_parsing() {
     }
 }
 
+/// Task 364 review, m1: an image of no known type is turned into its text, never left as an `img` with an
+/// empty address.
+#[test]
+fn an_image_of_no_known_type_leaves_its_text_and_no_img() {
+    let file = document(&Clip {
+        fragment: r#"<img src="image:0" alt="gone">"#,
+        images: vec![b"<svg onload=x()>"],
+    });
+    assert_eq!(body_of(&file), "gone");
+}
+
 // ── The cleaner (contract section 4) ─────────────────────────────────────────
 
 #[test]
