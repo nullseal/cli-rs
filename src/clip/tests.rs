@@ -1,7 +1,8 @@
 //! Tests of the web clip (task 364), against the leader's three data files, copied byte for byte into
 //! `tests/fixtures/html-share/`.
 
-use super::{clean, image_type, read};
+use super::{clean, document, image_type, read, Clip};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use crate::envelope::EnvelopeError;
 use serde_json::Value;
 
@@ -10,6 +11,7 @@ pub(crate) const FRAGMENTS_JSON: &str = include_str!("../../tests/fixtures/html-
 pub(crate) const VECTORS_JSON: &str = include_str!("../../tests/fixtures/html-share/vectors.json");
 /// The file the code embeds (the release builds copy `src/` only, so it cannot sit under `tests/`).
 const EMBEDDED_ALLOW_LIST: &str = include_str!("allow-list.json");
+const DOCUMENT_JSON: &str = include_str!("clip-document.json");
 fn json(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
@@ -365,6 +367,87 @@ fn the_yes_or_no_parts_of_the_embedded_list_are_those_the_code_does() {
     let required = list["requiredAttributes"].as_object().unwrap();
     assert_eq!(required.keys().collect::<Vec<_>>(), ["img"]);
     assert_eq!(required["img"]["otherwise"], "removeElementAndKeepText");
+}
+
+// ── The saved file (contract section 6) ──────────────────────────────────────
+
+/// The head and the tail as the data file gives them, the two placeholders filled.
+pub(crate) fn fixed_parts() -> (String, String) {
+    let parts = json(DOCUMENT_JSON);
+    let head = parts["head"].as_str().unwrap();
+    assert_eq!((head.matches("{policy}").count(), head.matches("{style}").count()), (1, 1));
+    let head = head.replace("{policy}", parts["policy"].as_str().unwrap()).replace("{style}", parts["style"].as_str().unwrap());
+    (head, parts["tail"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn the_fixed_head_allows_no_script_no_request_and_no_form_and_our_one_style_by_its_hash() {
+    let parts = json(DOCUMENT_JSON);
+    let style = parts["style"].as_str().unwrap();
+    let hash = {
+        use sha2::Digest;
+        B64.encode(sha2::Sha256::digest(style.as_bytes()))
+    };
+    let policy = format!("default-src 'none'; img-src data:; style-src 'sha256-{hash}'; form-action 'none'; base-uri 'none'");
+    assert_eq!(parts["policy"].as_str().unwrap(), policy);
+    let (head, tail) = fixed_parts();
+    assert!(head.contains(&format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">")));
+    assert!(head.contains("<meta name=\"referrer\" content=\"no-referrer\">"));
+    assert!(head.contains(&format!("<style>{style}</style>")));
+    assert!(head.find("Content-Security-Policy").unwrap() < head.find("<style>").unwrap(), "the policy comes before what it governs");
+    assert!(style.contains("overflow-x:auto") && style.contains("max-width:100%") && style.contains("color-scheme:light"));
+    for outside in ["url(", "@import", "://", "<script", "refresh", "<link"] {
+        assert!(!head.contains(outside) && !tail.contains(outside), "{outside}");
+    }
+}
+
+/// What the file holds between the head and the tail: the fragment of the file, and no more.
+pub(crate) fn body_of(file: &str) -> &str {
+    let (head, tail) = fixed_parts();
+    file.strip_prefix(head.as_str()).and_then(|rest| rest.strip_suffix(tail.as_str())).expect("the fixed head and tail")
+}
+
+#[test]
+fn the_saved_file_of_every_fragment_holds_the_policy_and_names_no_address_outside_a_link() {
+    let images: [&[u8]; 3] = [PNG, b"\xff\xd8\xff-jpeg-", b"GIF89a-gif-"];
+    let embedded: Vec<String> = images.iter().zip(["png", "jpeg", "gif"]).map(|(i, t)| format!("data:image/{t};base64,{}", B64.encode(i))).collect();
+    for (id, input, _) in fragments() {
+        let file = document(&Clip { fragment: &input, images: images.to_vec() });
+        let body = body_of(&file);
+        // Put back what the file may add, so that what is left is held to the allow list.
+        let mut found = tokens(body).unwrap_or_else(|e| panic!("{id}: {e}"));
+        for token in &mut found {
+            let Token::Start(name, attributes) = token else { continue };
+            if name == "a" {
+                let rel = attributes.iter().position(|(k, _)| k == "rel").unwrap_or_else(|| panic!("{id}: a link with no rel"));
+                assert_eq!(attributes.remove(rel).1, "noopener noreferrer", "{id}");
+            }
+            if name == "img" {
+                let src = &mut attributes.iter_mut().find(|(k, _)| k == "src").unwrap_or_else(|| panic!("{id}: an image with no src")).1;
+                let n = embedded.iter().position(|e| e == src).unwrap_or_else(|| panic!("{id}: an image that is not embedded: {src:.60}"));
+                *src = format!("image:{n}");
+            }
+        }
+        let outside = outside_the_list(&found, 3);
+        assert!(outside.is_empty(), "{id}: {outside:?}");
+    }
+}
+
+#[test]
+fn a_link_of_the_clip_gets_our_rel_and_no_attribute_of_its_own() {
+    let input = r#"<a href="https://example.test/" rel="opener" target="_top" referrerpolicy="unsafe-url" ping="https://example.test/p">x</a><a>y</a>"#;
+    assert_eq!(
+        body_of(&document(&Clip { fragment: input, images: Vec::new() })),
+        r#"<a href="https://example.test/" rel="noopener noreferrer">x</a><a rel="noopener noreferrer">y</a>"#
+    );
+}
+
+#[test]
+fn text_that_looks_like_an_image_or_a_link_is_left_as_text_in_the_saved_file() {
+    let input = r#"<p title="&lt;a href=&quot;x&quot;&gt; src=&quot;image:0&quot;">&lt;a&gt;&lt;img src="image:0"&gt;</p>"#;
+    let file = document(&Clip { fragment: input, images: vec![PNG] });
+    assert!(!body_of(&file).contains("data:image"), "{}", body_of(&file));
+    assert!(!body_of(&file).contains("noopener"), "{}", body_of(&file));
 }
 
 // ── Helpers for the flow tests ───────────────────────────────────────────────

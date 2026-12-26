@@ -12,6 +12,20 @@ impl<'a> StartTag<'a> {
     pub fn value(&self, name: &str) -> Option<&'a str> {
         self.attributes.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
     }
+
+    /// The tag again, `value` pushing each value in its escaped form.
+    pub fn write(&self, out: &mut String, mut value: impl FnMut(&str, &str, &mut String)) {
+        out.push('<');
+        out.push_str(self.name);
+        for (name, raw) in &self.attributes {
+            out.push(' ');
+            out.push_str(name);
+            out.push_str("=\"");
+            value(name, raw, out);
+            out.push('"');
+        }
+        out.push('>');
+    }
 }
 
 /// `html` with each start tag offered to `rewrite`: when it answers `true`, what it pushed stands in

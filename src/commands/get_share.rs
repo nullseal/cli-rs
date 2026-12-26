@@ -903,7 +903,7 @@ mod tests {
 
     // ── Task 364: a web clip (`html` share) ──────────────────────────────
 
-    use crate::clip::tests::{container_of, html_core, html_plaintext, open_bodies, VECTORS_JSON};
+    use crate::clip::tests::{body_of, container, container_of, html_core, html_plaintext, open_bodies, unhex, PNG, VECTORS_JSON};
 
     fn out_dir() -> (tempfile::TempDir, String) {
         let out = tempfile::tempdir().unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrong_password_on_an_html_share_is_answered_as_on_any_share() {
-        let server = html_core(ID, "another password", &crate::clip::tests::container(b"<p>x</p>", &[])).await;
+        let server = html_core(ID, "another password", &container(b"<p>x</p>", &[])).await;
         let (_out, dir) = out_dir();
         assert_eq!(get_from(&server, ID, &dir).await.0.unwrap_err().to_string(), "Wrong password. Try again in 5 seconds.");
         assert_eq!(open_bodies(&server).await.len(), 1);
@@ -1039,8 +1039,106 @@ mod tests {
     /// A clip whose sealed header says `html` but whose clear type is another is refused as changed.
     #[tokio::test]
     async fn a_clip_the_server_reports_as_another_type_is_refused_as_changed() {
-        let share = sealed_as(text("text", "x"), html_plaintext(ID, &crate::clip::tests::container(b"<p>x</p>", &[])));
+        let share = sealed_as(text("text", "x"), html_plaintext(ID, &container(b"<p>x</p>", &[])));
         refused_with(&share, EnvelopeError::Changed, "html reported as text").await;
+    }
+
+    #[tokio::test]
+    async fn an_html_share_is_opened_with_accepts_only_after_core_s_409_in_exactly_two_opens() {
+        let server = html_core(ID, PASSWORD, &container(b"<p>hello</p>", &[])).await;
+        let (out, dir) = out_dir();
+        get_from(&server, ID, &dir).await.0.unwrap();
+        let proof = derive_share_proof_of(&server).await;
+        assert_eq!(open_bodies(&server).await, [json!({"proof": proof}), json!({"proof": proof, "accepts": ["html"]})]);
+        assert_eq!(files_in(out.path()), [format!("nullseal-{ID}.html")]);
+        assert_eq!(body_of(&std::fs::read_to_string(out.path().join(format!("nullseal-{ID}.html"))).unwrap()), "<p>hello</p>");
+    }
+
+    /// The proof the fake expects, taken from the first `open`.
+    async fn derive_share_proof_of(server: &MockServer) -> String {
+        open_bodies(server).await[0]["proof"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn every_valid_vector_is_saved_as_one_file_with_its_images_embedded() {
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        for case in vectors["valid"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let bytes = container_of(case);
+            let server = html_core(ID, PASSWORD, &bytes).await;
+            let (out, dir) = out_dir();
+            get_from(&server, ID, &dir).await.0.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(files_in(out.path()), [format!("nullseal-{ID}.html")], "{name}");
+            let file = std::fs::read_to_string(out.path().join(format!("nullseal-{ID}.html"))).unwrap();
+            let clip = crate::clip::read(&bytes).unwrap();
+            assert_eq!(file, crate::clip::document(&clip), "{name}");
+        }
+    }
+
+    /// The leader's sealed example, from its ciphertext to the saved file.
+    #[tokio::test]
+    async fn the_sealed_example_goes_from_its_ciphertext_to_the_saved_file() {
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let sealed = &vectors["sealed"];
+        let text_of = |key: &str| sealed[key].as_str().unwrap().to_owned();
+        let (id, password) = (text_of("shareId"), text_of("password"));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/shares/{id}/access")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "shareId": id, "expiresAt": null, "oneTimeRead": true,
+                "proofMetadata": {"salt": sealed["proofSaltB64"], "iterations": sealed["iterations"], "kdf": "PBKDF2"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/shares/{id}/open")))
+            .and(body_partial_json(json!({"proof": sealed["proof"], "accepts": ["html"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "encryptedPayload": sealed["encryptedPayloadB64"],
+                "encryptionMetadata": {"algorithm": "AES-GCM", "kdf": "PBKDF2", "iterations": sealed["iterations"], "salt": sealed["saltB64"], "iv": sealed["ivB64"]},
+                "contentType": "html", "oneTimeRead": true,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/shares/{id}/open")))
+            .and(body_partial_json(json!({"proof": sealed["proof"]})))
+            .respond_with(not_accepted(json!("html")))
+            .mount(&server)
+            .await;
+        let (out, dir) = out_dir();
+        let mut printed = Vec::new();
+        get::run(&id, Some(password), &mut String::new, Some(dir), Some(server.uri()), false, ExtractOpts::default(), &mut |s| printed.push(s.to_owned()))
+            .await
+            .unwrap();
+        assert!(printed.is_empty());
+        let file = std::fs::read_to_string(out.path().join(format!("nullseal-{id}.html"))).unwrap();
+        let plaintext = unhex(sealed["plaintextHex"].as_str().unwrap());
+        let body = crate::envelope::open(&plaintext, &id).unwrap().body;
+        assert_eq!(file, crate::clip::document(&crate::clip::read(&body).unwrap()));
+        // The example has three images, the third of no known type: its text stays, the others are embedded.
+        let inside = body_of(&file);
+        assert_eq!(inside.matches("src=\"data:image/").count(), 2, "{inside}");
+        assert!(inside.contains("not an image") && !inside.contains("onclick") && !inside.contains("x()"), "{inside}");
+        let cleaned = sealed["expect"]["cleaned"].as_str().unwrap();
+        let fragment = crate::clip::read(&body).unwrap().fragment.to_owned();
+        assert_eq!(crate::clip::tests::tokens(&crate::clip::clean(&fragment, &[true, true, false])), crate::clip::tests::tokens(cleaned));
+    }
+
+    #[tokio::test]
+    async fn the_name_never_comes_from_the_clip_a_taken_name_is_numbered_and_nothing_is_overwritten() {
+        let body = container(b"<h1>../../evil.sh</h1><title>x.exe</title><p title=\"nullseal\">c</p>", &[PNG]);
+        let server = html_core(ID, PASSWORD, &body).await;
+        let (out, dir) = out_dir();
+        std::fs::write(out.path().join(format!("nullseal-{ID}.html")), b"mine").unwrap();
+        get_from(&server, ID, &dir).await.0.unwrap();
+        get_from(&server, ID, &dir).await.0.unwrap();
+        assert_eq!(
+            files_in(out.path()),
+            [format!("nullseal-{ID} (1).html"), format!("nullseal-{ID} (2).html"), format!("nullseal-{ID}.html")]
+        );
+        assert_eq!(std::fs::read(out.path().join(format!("nullseal-{ID}.html"))).unwrap(), b"mine");
     }
 
     // ── The leak canary ──────────────────────────────────────────────────

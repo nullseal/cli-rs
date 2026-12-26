@@ -1,0 +1,66 @@
+//! The file a clip is saved as (contract section 6): the fixed head, the cleaned fragment with its
+//! images embedded and our `rel` on every link, and the fixed tail. The head, the tail, the style and
+//! the policy line are the data of `clip-document.json`, which the website writes byte for byte too.
+
+use std::sync::LazyLock;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::Deserialize;
+
+use super::clean::{clean, image_number};
+use super::container::{image_type, Clip};
+use super::markup::{rewrite_start_tags, StartTag};
+
+/// What a link gets from us; the clip's own `rel` does not pass the cleaner.
+const LINK_REL: &str = "noopener noreferrer";
+
+struct Fixed {
+    head: String,
+    tail: String,
+}
+
+#[derive(Deserialize)]
+struct Parts {
+    policy: String,
+    style: String,
+    head: String,
+    tail: String,
+}
+
+static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
+    let parts: Parts = serde_json::from_str(include_str!("clip-document.json")).expect("the embedded document, which the tests read");
+    Fixed { head: parts.head.replace("{policy}", &parts.policy).replace("{style}", &parts.style), tail: parts.tail }
+});
+
+/// The whole file of `clip`: one page that runs no script, asks for nothing and names no address
+/// outside its links.
+pub fn document(clip: &Clip<'_>) -> String {
+    let types: Vec<Option<&str>> = clip.images.iter().map(|image| image_type(image)).collect();
+    let shown: Vec<bool> = types.iter().map(Option::is_some).collect();
+    let cleaned = clean(clip.fragment, &shown);
+    let body = rewrite_start_tags(&cleaned, |tag, out| match tag.name {
+        "a" => {
+            let mut link = StartTag { name: tag.name, attributes: tag.attributes.clone() };
+            link.attributes.push(("rel", LINK_REL));
+            link.write(out, |_, value, out| out.push_str(value));
+            true
+        }
+        "img" => {
+            tag.write(out, |name, value, out| match image_number(value).filter(|_| name == "src") {
+                // The cleaner kept `image:n` only for an image of a known type.
+                Some(n) => {
+                    if let (Some(Some(kind)), Some(image)) = (types.get(n), clip.images.get(n)) {
+                        out.push_str("data:image/");
+                        out.push_str(kind);
+                        out.push_str(";base64,");
+                        B64.encode_string(image, out);
+                    }
+                }
+                None => out.push_str(value),
+            });
+            true
+        }
+        _ => false,
+    });
+    [FIXED.head.as_str(), &body, &FIXED.tail].concat()
+}

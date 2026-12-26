@@ -481,11 +481,11 @@ async fn run_server(
         resolve_password(given_password.as_deref(), ask)
     })
     .await?;
-    deliver(&opened.content, &opened.kind, output_dir, extract_opts, log)
+    deliver(&opened.content, &opened.kind, share_id, output_dir, extract_opts, log)
 }
 
-/// What a decrypted share becomes: a saved file (a folder archive is extracted),
-/// or text printed through `log`.
+/// What a decrypted share becomes: a saved file (a folder archive is extracted; a web clip is one
+/// cleaned `.html` file), or text printed through `log`.
 ///
 /// Task 165: `kind` is what the sender sealed, never what the server reported, so
 /// the name rules, the folder decision, the extraction and `--replace-delete` run
@@ -493,23 +493,28 @@ async fn run_server(
 fn deliver(
     decrypted: &[u8],
     kind: &crate::envelope::Kind,
+    share_id: &str,
     output_dir: Option<&str>,
     extract_opts: ExtractOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    if let crate::envelope::Kind::File { filename, mime_type } = kind {
-        let dir = output_dir.unwrap_or(".");
-        save_received_file(decrypted, filename, mime_type, dir, extract_opts)?;
-        return Ok(());
-    }
-
-    if *kind == crate::envelope::Kind::Html {
-        // Nothing of a clip is ever printed; this step does not save one yet.
-        bail!(crate::envelope::EnvelopeError::Damaged);
-    }
-
-    log(std::str::from_utf8(decrypted).unwrap_or("(binary data)"));
-    Ok(())
+    use crate::envelope::Kind;
+    let (page, page_name);
+    let (bytes, filename, mime_type) = match kind {
+        Kind::File { filename, mime_type } => (decrypted, filename.as_str(), mime_type.as_str()),
+        // Task 364: the name is made from the share ID, never from the clip.
+        Kind::Html => {
+            let clip = crate::clip::read(decrypted)?;
+            page = crate::clip::document(&clip);
+            page_name = format!("nullseal-{share_id}.html");
+            (page.as_bytes(), page_name.as_str(), "text/html")
+        }
+        Kind::Text | Kind::Password => {
+            log(std::str::from_utf8(decrypted).unwrap_or("(binary data)"));
+            return Ok(());
+        }
+    };
+    save_received_file(bytes, filename, mime_type, output_dir.unwrap_or("."), extract_opts)
 }
 
 // ── P2P mode ──────────────────────────────────────────────────────────────────

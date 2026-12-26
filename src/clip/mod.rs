@@ -1,13 +1,19 @@
 //! A web clip, the `html` share type (contract `docs/tasks/html-share/CONTRACT.md`): its sealed body
-//! is the container `NSC1`, read by [`read`]; its fragment is shown only after [`clean`].
+//! is the container `NSC1`, read by [`read`]; what `get` saves of it is [`document`], whose fragment
+//! has been cleaned.
 
 mod clean;
 mod container;
+mod document;
 mod list;
 mod markup;
 
+#[cfg(test)]
 pub use clean::clean;
-pub use container::{image_type, read};
+#[cfg(test)]
+pub use container::{image_type, Clip};
+pub use container::read;
+pub use document::document;
 
 #[cfg(test)]
 pub(crate) mod tests;

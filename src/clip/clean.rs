@@ -50,12 +50,15 @@ fn allowed(rule: Rule, value: &str, shown: &[bool]) -> bool {
     match rule {
         Rule::AnyText => true,
         Rule::WebUrl => web_url(value),
-        Rule::ImageRef => value
-            .strip_prefix(LIST.rules.image_ref.prefix.as_str())
-            .and_then(number)
-            .is_some_and(|n| usize::try_from(n).ok().and_then(|n| shown.get(n)) == Some(&true)),
+        Rule::ImageRef => image_number(value).is_some_and(|n| shown.get(n) == Some(&true)),
         Rule::Span => number(value).is_some_and(|n| (LIST.rules.span.min..=LIST.rules.span.max).contains(&n)),
     }
+}
+
+/// The number of `image:n`, if the value is one.
+pub(super) fn image_number(value: &str) -> Option<usize> {
+    let n = value.strip_prefix(LIST.rules.image_ref.prefix.as_str()).and_then(number)?;
+    usize::try_from(n).ok()
 }
 
 /// A decimal number as the list has it: ASCII digits only, no leading zero.
