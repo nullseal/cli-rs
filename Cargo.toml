@@ -56,9 +56,9 @@ qr2term = "0.3.3"
 # Task 364: a web clip (`html` share) is cleaned before `get` saves it. Pinned: how `ammonia` parses
 # and writes a fragment was tried on 4.2.7 (tasks 357, 359), so a new version is tried again first.
 ammonia = "=4.2.7"
-# Task 364: the one rule of the web clip's allow list that is written as a pattern. Already in
-# Cargo.lock, so no package is added.
-regex = "1"
+# Task 364: the one rule of the web clip's allow list that is written as a pattern, matched in ASCII, so
+# without the Unicode tables. Already in Cargo.lock, so no package is added.
+regex = { version = "1", default-features = false, features = ["std"] }
 
 # Folder shares (task 051) — pure-Rust zip pack/extract compiled into the binary.
 # default-features = false keeps out C-backed codecs (bzip2 …); "deflate" is the
