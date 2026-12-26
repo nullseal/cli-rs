@@ -918,10 +918,14 @@ mod tests {
     }
 
     async fn get_from(server: &MockServer, id: &str, dir: &str) -> (anyhow::Result<()>, Vec<String>) {
+        get_with(server, id, PASSWORD, dir).await
+    }
+
+    async fn get_with(server: &MockServer, id: &str, password: &str, dir: &str) -> (anyhow::Result<()>, Vec<String>) {
         let mut printed = Vec::new();
         let result = get::run(
             id,
-            Some(PASSWORD.to_owned()),
+            Some(password.to_owned()),
             &mut String::new,
             Some(dir.to_owned()),
             Some(server.uri()),
@@ -1069,7 +1073,7 @@ mod tests {
             let bytes = container_of(case);
             let server = html_core(ID, PASSWORD, &bytes).await;
             let (out, dir) = out_dir();
-            get_from(&server, ID, &dir).await.0.unwrap_or_else(|e| panic!("{name}: {e}"));
+            get_from(&server, ID, &dir).await.0.expect(name);
             assert_eq!(files_in(out.path()), [format!("nullseal-{ID}.html")], "{name}");
             let file = std::fs::read_to_string(out.path().join(format!("nullseal-{ID}.html"))).unwrap();
             let clip = crate::clip::read(&bytes).unwrap();
@@ -1110,10 +1114,8 @@ mod tests {
             .mount(&server)
             .await;
         let (out, dir) = out_dir();
-        let mut printed = Vec::new();
-        get::run(&id, Some(password), &mut String::new, Some(dir), Some(server.uri()), false, ExtractOpts::default(), &mut |s| printed.push(s.to_owned()))
-            .await
-            .unwrap();
+        let (result, printed) = get_with(&server, &id, &password, &dir).await;
+        result.unwrap();
         assert!(printed.is_empty());
         let file = std::fs::read_to_string(out.path().join(format!("nullseal-{id}.html"))).unwrap();
         let plaintext = unhex(sealed["plaintextHex"].as_str().unwrap());
