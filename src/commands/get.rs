@@ -505,6 +505,13 @@ fn deliver(
         // Task 364: the name is made from the share ID, never from the clip.
         Kind::Html => {
             let clip = crate::clip::read(decrypted)?;
+            // Sizes and a count only: nothing of the clip is ever printed.
+            super::log::event(&format!(
+                "web clip: {} of HTML, {} image(s) of {}",
+                super::format_size(clip.fragment.len()),
+                clip.images.len(),
+                super::format_size(clip.images.iter().map(|image| image.len()).sum()),
+            ));
             page = crate::clip::document(&clip);
             page_name = format!("nullseal-{share_id}.html");
             (page.as_bytes(), page_name.as_str(), "text/html")
@@ -3707,6 +3714,27 @@ mod tests {
                 assert!(connected.is_err(), "{link:?}: something connected");
             }
         }
+    }
+
+    /// Task 364: a web clip is a saved file, so `--clipboard` saves it and copies nothing, and nothing of
+    /// it reaches `out`, the log or the clipboard.
+    #[tokio::test]
+    async fn get_clipboard_on_a_web_clip_saves_the_file_and_copies_nothing() {
+        let body = crate::clip::tests::container(b"<p title=\"CLIP-CANARY\">CLIP-CANARY</p><img alt=\"CLIP-CANARY\">", &[]);
+        let server = crate::clip::tests::html_core("k7m29xqp4tna", "mypassword", &body).await;
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_str().unwrap().to_owned();
+        let core = server.uri();
+        let mut clipboard = fake::Fake::new();
+        let ran = copying(&mut clipboard, async |print: &mut dyn FnMut(&str)| {
+            super::run("s/k7m29xqp4tna", Some("mypassword".to_owned()), &mut String::new, Some(dir), Some(core), false, ExtractOpts::default(), print).await
+        })
+        .await;
+        assert_untouched(&ran, &clipboard);
+        assert!(ran.shown.ends_with(NOTHING_COPIED), "{}", ran.shown);
+        assert!(ran.printed.is_empty(), "{:?}", ran.printed);
+        assert!(!ran.shown.contains("CANARY"), "{}", ran.shown);
+        assert!(std::fs::read_to_string(out.path().join("nullseal-k7m29xqp4tna.html")).unwrap().contains("CLIP-CANARY"));
     }
 
     /// Every kind of character a copy could change, and a canary no line may hold.

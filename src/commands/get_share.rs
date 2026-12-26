@@ -1141,6 +1141,22 @@ mod tests {
         assert_eq!(std::fs::read(out.path().join(format!("nullseal-{ID}.html"))).unwrap(), b"mine");
     }
 
+    /// `--verbose` gives the sizes and the number of images, never a title, an address or text.
+    #[tokio::test]
+    async fn the_verbose_lines_of_a_clip_give_sizes_and_the_number_of_images_and_nothing_of_it() {
+        let fragment = r#"<h1>CANARY-title</h1><p title="CANARY-hover"><a href="https://canary.example.test/x">CANARY-link</a><img src="image:0" alt="CANARY-alt"></p>"#;
+        let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[PNG, PNG])).await;
+        let (_out, dir) = out_dir();
+        let _ = (log_captured(), display_captured());
+        let (result, printed) = get_from(&server, ID, &dir).await;
+        result.unwrap();
+        let shown = [log_captured(), display_captured(), printed].concat().join("\n");
+        assert!(shown.contains(&format!("web clip: {} B of HTML, 2 image(s) of {} B", fragment.len(), 2 * PNG.len())), "{shown}");
+        for canary in ["CANARY", "canary.example"] {
+            assert!(!shown.contains(canary), "{canary}: {shown}");
+        }
+    }
+
     // ── The leak canary ──────────────────────────────────────────────────
 
     /// A stateful fake core: it keeps what `POST /shares` and `PUT` stored and
