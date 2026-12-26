@@ -59,7 +59,13 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-png-";
 
 /// Words that are in the clip and may be in no output; some carry the control characters that
 /// drive a terminal.
-const CANARIES: [&str; 5] = ["CANARY-heading", "CANARY-alt", "CANARY-hover", "canary.example.test", "CANARY-gone"];
+const CANARIES: [&str; 5] = [
+    "CANARY-heading",
+    "CANARY-alt",
+    "CANARY-hover",
+    "canary.example.test",
+    "CANARY-gone",
+];
 
 fn clip_fragment() -> String {
     "<h1>CANARY-heading</h1><p title=\"CANARY-hover\u{1b}]0;x\u{7}\"><a href=\"https://canary.example.test/p\">CANARY-heading\u{1b}[31m\u{9b}2J\u{202e}</a>\
@@ -68,7 +74,12 @@ fn clip_fragment() -> String {
 }
 
 /// A share of this type holding `body`; an `html` one answers 409 until the client accepts it.
-async fn core(content_type: &'static str, header_extra: &str, body: &[u8], file: Option<Value>) -> MockServer {
+async fn core(
+    content_type: &'static str,
+    header_extra: &str,
+    body: &[u8],
+    file: Option<Value>,
+) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/shares/{ID}/access")))
@@ -81,7 +92,12 @@ async fn core(content_type: &'static str, header_extra: &str, body: &[u8], file:
     let header = format!(r#"{{"contentType":"{content_type}","shareId":"{ID}"{header_extra}}}"#);
     let (salt, iv) = ([9u8; 16], [7u8; 12]);
     let cipher = Aes256Gcm::new_from_slice(&derive(PASSWORD, &salt)).unwrap();
-    let ciphertext = cipher.encrypt(&Nonce::try_from(&iv[..]).unwrap(), envelope(&header, body).as_slice()).unwrap();
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::try_from(&iv[..]).unwrap(),
+            envelope(&header, body).as_slice(),
+        )
+        .unwrap();
     let mut opened = json!({
         "encryptedPayload": B64.encode(ciphertext),
         "encryptionMetadata": {"algorithm": "AES-GCM", "kdf": "PBKDF2", "iterations": ITERATIONS, "salt": B64.encode(salt), "iv": B64.encode(iv)},
@@ -96,11 +112,13 @@ async fn core(content_type: &'static str, header_extra: &str, body: &[u8], file:
         .respond_with(move |r: &Request| {
             let sent: Value = serde_json::from_slice(&r.body).unwrap();
             if sent["proof"] != proof.as_str() {
-                ResponseTemplate::new(401).set_body_json(json!({"code": "wrong_password", "retryAfterSeconds": 5}))
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"code": "wrong_password", "retryAfterSeconds": 5}))
             } else if content_type != "html" || sent["accepts"] == json!(["html"]) {
                 ResponseTemplate::new(200).set_body_json(opened.clone())
             } else {
-                ResponseTemplate::new(409).set_body_json(json!({"code": "type_not_accepted", "contentType": "html"}))
+                ResponseTemplate::new(409)
+                    .set_body_json(json!({"code": "type_not_accepted", "contentType": "html"}))
             }
         })
         .mount(&server)
@@ -135,7 +153,14 @@ async fn seen(server: &MockServer) -> Vec<String> {
         .await
         .unwrap()
         .iter()
-        .map(|r| format!("{} {} {}", r.method, r.url.path(), String::from_utf8_lossy(&r.body)))
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                r.method,
+                r.url.path(),
+                String::from_utf8_lossy(&r.body)
+            )
+        })
         .collect()
 }
 
@@ -149,7 +174,14 @@ async fn get_of_a_clip_prints_nothing_of_it_in_every_output_mode() {
     for mode in [&[][..], &["--pipe"][..], &["--verbose"][..]] {
         let server = core("html", "", &container(&fragment, &[PNG]), None).await;
         let out_dir = tempfile::tempdir().unwrap();
-        let mut args = vec!["get", ID, "-p", PASSWORD, "-o", out_dir.path().to_str().unwrap()];
+        let mut args = vec![
+            "get",
+            ID,
+            "-p",
+            PASSWORD,
+            "-o",
+            out_dir.path().to_str().unwrap(),
+        ];
         args.extend_from_slice(mode);
         let out = nullseal(&server, &args).await;
         let err = text(&out.stderr);
@@ -159,13 +191,23 @@ async fn get_of_a_clip_prints_nothing_of_it_in_every_output_mode() {
             assert!(!err.contains(canary), "{mode:?} {canary}: {err}");
         }
         // No control character of any kind reaches the terminal (only the line ends of our own lines).
-        assert!(!err.chars().any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'), "{mode:?}: {err:?}");
+        assert!(
+            !err.chars()
+                .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+            "{mode:?}: {err:?}"
+        );
         let saved = out_dir.path().join(format!("nullseal-{ID}.html"));
         assert!(saved.is_file(), "{mode:?}");
         match mode.first() {
             Some(&"--pipe") => assert!(err.is_empty(), "nothing at all: {err}"),
-            Some(&"--verbose") => assert!(err.contains("web clip:") && err.contains("1 image(s)"), "{err}"),
-            _ => assert!(err.contains(&format!("Saved: {}", saved.display())), "{err}"),
+            Some(&"--verbose") => assert!(
+                err.contains("web clip:") && err.contains("1 image(s)"),
+                "{err}"
+            ),
+            _ => assert!(
+                err.contains(&format!("Saved: {}", saved.display())),
+                "{err}"
+            ),
         }
     }
 }
@@ -177,18 +219,37 @@ async fn after_saving_a_clip_get_says_what_it_says_after_saving_a_file() {
     let out_dir = tempfile::tempdir().unwrap();
     let dir = out_dir.path().to_str().unwrap();
     let server = core("html", "", &container("<p>x</p>", &[]), None).await;
-    let clip = text(&nullseal(&server, &["get", ID, "-p", PASSWORD, "-o", dir]).await.stderr);
+    let clip = text(
+        &nullseal(&server, &["get", ID, "-p", PASSWORD, "-o", dir])
+            .await
+            .stderr,
+    );
     let server = core(
         "file",
         r#","filename":"a.html","mimeType":"text/html""#,
         b"<p>x</p>",
-        Some(json!({"filename": "a.html", "mimeType": "text/html", "size": 8, "extension": ".html"})),
+        Some(
+            json!({"filename": "a.html", "mimeType": "text/html", "size": 8, "extension": ".html"}),
+        ),
     )
     .await;
-    let file = text(&nullseal(&server, &["get", ID, "-p", PASSWORD, "-o", dir]).await.stderr);
-    let size = |s: &str| s.split("Decrypted successfully (").nth(1).unwrap().split(')').next().unwrap().to_owned();
+    let file = text(
+        &nullseal(&server, &["get", ID, "-p", PASSWORD, "-o", dir])
+            .await
+            .stderr,
+    );
+    let size = |s: &str| {
+        s.split("Decrypted successfully (")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
     assert_eq!(
-        clip.replace(&format!("nullseal-{ID}.html"), "NAME").replace(&size(&clip), "SIZE"),
+        clip.replace(&format!("nullseal-{ID}.html"), "NAME")
+            .replace(&size(&clip), "SIZE"),
         file.replace("a.html", "NAME").replace(&size(&file), "SIZE")
     );
 }
@@ -198,20 +259,33 @@ async fn after_saving_a_clip_get_says_what_it_says_after_saving_a_file() {
 #[tokio::test]
 async fn a_text_a_password_and_a_file_open_exactly_as_before() {
     let access = format!("GET /shares/{ID}/access ");
-    let open = format!(r#"POST /shares/{ID}/open {{"proof":"{}"}}"#, proof_of(PASSWORD));
+    let open = format!(
+        r#"POST /shares/{ID}/open {{"proof":"{}"}}"#,
+        proof_of(PASSWORD)
+    );
     for content_type in ["text", "password"] {
         let server = core(content_type, "", b"top secret", None).await;
         let out = nullseal(&server, &["get", ID, "-p", PASSWORD]).await;
         assert_eq!(out.status.code(), Some(0));
         assert_eq!(text(&out.stdout), "top secret\n", "{content_type}");
-        assert_eq!(text(&out.stderr), "  › Checking password…\n  ✓ Decrypted successfully (10 B)\n", "{content_type}");
-        assert_eq!(seen(&server).await, [access.clone(), open.clone()], "{content_type}");
+        assert_eq!(
+            text(&out.stderr),
+            "  › Checking password…\n  ✓ Decrypted successfully (10 B)\n",
+            "{content_type}"
+        );
+        assert_eq!(
+            seen(&server).await,
+            [access.clone(), open.clone()],
+            "{content_type}"
+        );
     }
     let server = core(
         "file",
         r#","filename":"a.txt","mimeType":"text/plain""#,
         b"file bytes",
-        Some(json!({"filename": "a.txt", "mimeType": "text/plain", "size": 10, "extension": ".txt"})),
+        Some(
+            json!({"filename": "a.txt", "mimeType": "text/plain", "size": 10, "extension": ".txt"}),
+        ),
     )
     .await;
     let out_dir = tempfile::tempdir().unwrap();
@@ -221,8 +295,13 @@ async fn a_text_a_password_and_a_file_open_exactly_as_before() {
     assert!(out.stdout.is_empty());
     assert_eq!(
         text(&out.stderr),
-        format!("  › Checking password…\n  ✓ Decrypted successfully (10 B)\n  › Saved: {dir}/a.txt\n")
+        format!(
+            "  › Checking password…\n  ✓ Decrypted successfully (10 B)\n  › Saved: {dir}/a.txt\n"
+        )
     );
     assert_eq!(seen(&server).await, [access, open]);
-    assert_eq!(std::fs::read(out_dir.path().join("a.txt")).unwrap(), b"file bytes");
+    assert_eq!(
+        std::fs::read(out_dir.path().join("a.txt")).unwrap(),
+        b"file bytes"
+    );
 }

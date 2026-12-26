@@ -1015,6 +1015,8 @@ mod tests {
     }
 
     #[tokio::test]
+    // The lock only keeps another test from muting the lines this one says must not be there.
+    #[allow(clippy::await_holding_lock)]
     async fn a_broken_vector_is_refused_as_damaged_and_nothing_is_written_or_said() {
         let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
         for case in vectors["broken"].as_array().unwrap() {

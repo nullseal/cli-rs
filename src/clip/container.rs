@@ -20,7 +20,9 @@ pub struct Clip<'a> {
 
 /// Read a container, or refuse it as damaged.
 pub fn read(body: &[u8]) -> Result<Clip<'_>, EnvelopeError> {
-    parts(body).filter(|clip| bounded(clip.fragment)).ok_or(EnvelopeError::Damaged)
+    parts(body)
+        .filter(|clip| bounded(clip.fragment))
+        .ok_or(EnvelopeError::Damaged)
 }
 
 /// The layout: every length is checked before its bytes are taken, and the lengths add up to the
@@ -55,7 +57,9 @@ fn parts(body: &[u8]) -> Option<Clip<'_>> {
     if !rest.is_empty() {
         return None;
     }
-    let fragment = std::str::from_utf8(fragment).ok().filter(|f| !f.starts_with('\u{feff}'))?;
+    let fragment = std::str::from_utf8(fragment)
+        .ok()
+        .filter(|f| !f.starts_with('\u{feff}'))?;
     Some(Clip { fragment, images })
 }
 
@@ -66,7 +70,10 @@ fn bounded(fragment: &str) -> bool {
     let limits = &LIST.limits;
     let over = limits.less_than_signs + 1;
     fragment.bytes().filter(|&b| b == b'<').take(over).count() < over
-        && FORMATTING_TAG.find_iter(fragment).take(limits.formatting_tags_with_attributes + 1).count()
+        && FORMATTING_TAG
+            .find_iter(fragment)
+            .take(limits.formatting_tags_with_attributes + 1)
+            .count()
             <= limits.formatting_tags_with_attributes
 }
 
@@ -76,7 +83,10 @@ pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
         .iter()
         .find(|kind| {
             kind.any_of.iter().any(|runs| {
-                runs.iter().all(|run| bytes.get(run.offset..run.offset + run.bytes.len()) == Some(run.bytes.as_slice()))
+                runs.iter().all(|run| {
+                    bytes.get(run.offset..run.offset + run.bytes.len())
+                        == Some(run.bytes.as_slice())
+                })
             })
         })
         .map(|kind| kind.r#type.as_str())

@@ -10,7 +10,10 @@ pub(super) struct StartTag<'a> {
 
 impl<'a> StartTag<'a> {
     pub fn value(&self, name: &str) -> Option<&'a str> {
-        self.attributes.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+        self.attributes
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
     }
 
     /// The tag again, `value` pushing each value in its escaped form.
@@ -30,7 +33,10 @@ impl<'a> StartTag<'a> {
 
 /// `html` with each start tag offered to `rewrite`: when it answers `true`, what it pushed stands in
 /// place of the tag; everything else is copied as it is.
-pub(super) fn rewrite_start_tags(html: &str, mut rewrite: impl FnMut(&StartTag<'_>, &mut String) -> bool) -> String {
+pub(super) fn rewrite_start_tags(
+    html: &str,
+    mut rewrite: impl FnMut(&StartTag<'_>, &mut String) -> bool,
+) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(at) = rest.find('<') {
@@ -62,7 +68,10 @@ fn tag_len(html: &str) -> usize {
 
 /// `<name a="v" b="w">` taken apart.
 fn parse(tag: &str) -> StartTag<'_> {
-    let inside = tag.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or_default();
+    let inside = tag
+        .strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .unwrap_or_default();
     let (name, mut rest) = inside.split_at(inside.find(' ').unwrap_or(inside.len()));
     let mut attributes = Vec::new();
     while let Some((key, value)) = rest.trim_start().split_once("=\"") {
@@ -77,7 +86,13 @@ fn parse(tag: &str) -> StartTag<'_> {
 
 /// An attribute value of the serializer's back to its text: the five references it writes, once.
 pub(super) fn unescape(value: &str) -> String {
-    const REFERENCES: [(&str, char); 5] = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&nbsp;", '\u{a0}')];
+    const REFERENCES: [(&str, char); 5] = [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&nbsp;", '\u{a0}'),
+    ];
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(at) = rest.find('&') {

@@ -104,17 +104,22 @@ fn from_hex<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
     let hex = String::deserialize(d)?;
     (0..hex.len())
         .step_by(2)
-        .map(|i| hex.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .map(|i| {
+            hex.get(i..i + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
         .collect::<Option<_>>()
         .ok_or_else(|| serde::de::Error::custom("not hex"))
 }
 
 pub(super) static LIST: LazyLock<AllowList> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("allow-list.json")).expect("the embedded allow list, which the tests read")
+    serde_json::from_str(include_str!("allow-list.json"))
+        .expect("the embedded allow list, which the tests read")
 });
 
 /// The start tags that are counted before anything parses the fragment (contract section 3): the
 /// list's pattern, in any ASCII letter case.
 pub(super) static FORMATTING_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("(?i-u){}", LIST.limits.formatting_tag_pattern)).expect("the pattern of the embedded allow list")
+    Regex::new(&format!("(?i-u){}", LIST.limits.formatting_tag_pattern))
+        .expect("the pattern of the embedded allow list")
 });

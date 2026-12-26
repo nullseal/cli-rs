@@ -28,8 +28,15 @@ struct Parts {
 }
 
 static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
-    let parts: Parts = serde_json::from_str(include_str!("clip-document.json")).expect("the embedded document, which the tests read");
-    Fixed { head: parts.head.replace("{policy}", &parts.policy).replace("{style}", &parts.style), tail: parts.tail }
+    let parts: Parts = serde_json::from_str(include_str!("clip-document.json"))
+        .expect("the embedded document, which the tests read");
+    Fixed {
+        head: parts
+            .head
+            .replace("{policy}", &parts.policy)
+            .replace("{style}", &parts.style),
+        tail: parts.tail,
+    }
 });
 
 /// The whole file of `clip`: one page that runs no script, asks for nothing and names no address
@@ -40,23 +47,29 @@ pub fn document(clip: &Clip<'_>) -> String {
     let cleaned = clean(clip.fragment, &shown);
     let body = rewrite_start_tags(&cleaned, |tag, out| match tag.name {
         "a" => {
-            let mut link = StartTag { name: tag.name, attributes: tag.attributes.clone() };
+            let mut link = StartTag {
+                name: tag.name,
+                attributes: tag.attributes.clone(),
+            };
             link.attributes.push(("rel", LINK_REL));
             link.write(out, |_, value, out| out.push_str(value));
             true
         }
         "img" => {
-            tag.write(out, |name, value, out| match image_number(value).filter(|_| name == "src") {
-                // The cleaner kept `image:n` only for an image of a known type.
-                Some(n) => {
-                    if let (Some(Some(kind)), Some(image)) = (types.get(n), clip.images.get(n)) {
-                        out.push_str("data:image/");
-                        out.push_str(kind);
-                        out.push_str(";base64,");
-                        B64.encode_string(image, out);
+            tag.write(out, |name, value, out| {
+                match image_number(value).filter(|_| name == "src") {
+                    // The cleaner kept `image:n` only for an image of a known type.
+                    Some(n) => {
+                        if let (Some(Some(kind)), Some(image)) = (types.get(n), clip.images.get(n))
+                        {
+                            out.push_str("data:image/");
+                            out.push_str(kind);
+                            out.push_str(";base64,");
+                            B64.encode_string(image, out);
+                        }
                     }
+                    None => out.push_str(value),
                 }
-                None => out.push_str(value),
             });
             true
         }

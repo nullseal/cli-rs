@@ -2,12 +2,14 @@
 //! `tests/fixtures/html-share/`.
 
 use super::{clean, document, image_type, read, Clip};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use crate::envelope::EnvelopeError;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::Value;
 
-pub(crate) const ALLOW_LIST_JSON: &str = include_str!("../../tests/fixtures/html-share/allow-list.json");
-pub(crate) const FRAGMENTS_JSON: &str = include_str!("../../tests/fixtures/html-share/fragments.json");
+pub(crate) const ALLOW_LIST_JSON: &str =
+    include_str!("../../tests/fixtures/html-share/allow-list.json");
+pub(crate) const FRAGMENTS_JSON: &str =
+    include_str!("../../tests/fixtures/html-share/fragments.json");
 pub(crate) const VECTORS_JSON: &str = include_str!("../../tests/fixtures/html-share/vectors.json");
 /// The file the code embeds (the release builds copy `src/` only, so it cannot sit under `tests/`).
 const EMBEDDED_ALLOW_LIST: &str = include_str!("allow-list.json");
@@ -17,7 +19,10 @@ fn json(text: &str) -> Value {
 }
 
 pub(crate) fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 /// A container as the contract lays it out, written by hand (the CLI has no writer).
@@ -47,14 +52,27 @@ pub(crate) fn container_of(case: &Value) -> Vec<u8> {
     let fragment = format!(
         "{}{}{}",
         part["head"].as_str().unwrap(),
-        part["fill"].as_str().unwrap().repeat(part["count"].as_u64().unwrap() as usize),
+        part["fill"]
+            .as_str()
+            .unwrap()
+            .repeat(part["count"].as_u64().unwrap() as usize),
         part["tail"].as_str().unwrap()
     );
     let image = unhex(recipe["images"]["hex"].as_str().unwrap());
     let images = vec![image.as_slice(); recipe["images"]["count"].as_u64().unwrap() as usize];
     let out = container(fragment.as_bytes(), &images);
-    assert_eq!(out.len() as u64, case["containerBytes"].as_u64().unwrap(), "{}", case["name"]);
-    assert_eq!(crate::crypto::sha256_bytes(&out), case["containerSha256"].as_str().unwrap(), "{}", case["name"]);
+    assert_eq!(
+        out.len() as u64,
+        case["containerBytes"].as_u64().unwrap(),
+        "{}",
+        case["name"]
+    );
+    assert_eq!(
+        crate::crypto::sha256_bytes(&out),
+        case["containerSha256"].as_str().unwrap(),
+        "{}",
+        case["name"]
+    );
     out
 }
 
@@ -63,13 +81,28 @@ pub(crate) fn container_of(case: &Value) -> Vec<u8> {
 #[test]
 fn the_copies_of_the_data_files_have_the_hashes_of_their_readme() {
     for (name, copy, hash) in [
-        ("allow-list.json", ALLOW_LIST_JSON, "5e3e44e620819101388527c02853ceb7ce612dc40e65a46e211234c659f75082"),
-        ("fragments.json", FRAGMENTS_JSON, "46a1a82e041f507c9c287ac32781403af130d02351fa39e0ccb770b4da7a544c"),
-        ("vectors.json", VECTORS_JSON, "0a65ff168a3dbaee380e33f776f4975185389e99b40999375410c3af925465da"),
+        (
+            "allow-list.json",
+            ALLOW_LIST_JSON,
+            "5e3e44e620819101388527c02853ceb7ce612dc40e65a46e211234c659f75082",
+        ),
+        (
+            "fragments.json",
+            FRAGMENTS_JSON,
+            "46a1a82e041f507c9c287ac32781403af130d02351fa39e0ccb770b4da7a544c",
+        ),
+        (
+            "vectors.json",
+            VECTORS_JSON,
+            "0a65ff168a3dbaee380e33f776f4975185389e99b40999375410c3af925465da",
+        ),
     ] {
         assert_eq!(crate::crypto::sha256_bytes(copy.as_bytes()), hash, "{name}");
     }
-    assert_eq!(EMBEDDED_ALLOW_LIST, ALLOW_LIST_JSON, "the embedded copy is the same file");
+    assert_eq!(
+        EMBEDDED_ALLOW_LIST, ALLOW_LIST_JSON,
+        "the embedded copy is the same file"
+    );
 }
 
 // ── A reader of the markup the cleaner writes, for the checks ────────────────
@@ -87,7 +120,14 @@ fn decode(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let known = [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&nbsp;", "\u{a0}"), ("&#39;", "'")];
+        let known = [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&nbsp;", "\u{a0}"),
+            ("&#39;", "'"),
+        ];
         match known.iter().find(|(from, _)| rest.starts_with(from)) {
             Some((from, to)) => {
                 out.push_str(to);
@@ -117,7 +157,11 @@ pub(crate) fn tokens(html: &str) -> Result<Vec<Token>, String> {
         } else if let Some(mut after) = rest.strip_prefix('<') {
             let end = after.find([' ', '>']).ok_or("a tag that does not end")?;
             let name = &after[..end];
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
                 return Err(format!("not a start tag: <{name}"));
             }
             after = &after[end..];
@@ -128,7 +172,9 @@ pub(crate) fn tokens(html: &str) -> Result<Vec<Token>, String> {
                     rest = next;
                     break;
                 }
-                let eq = after.find("=\"").ok_or_else(|| format!("an attribute with no quoted value in <{name}"))?;
+                let eq = after
+                    .find("=\"")
+                    .ok_or_else(|| format!("an attribute with no quoted value in <{name}"))?;
                 let key = &after[..eq];
                 if key.is_empty() || key.contains([' ', '>', '<', '"', '\'', '/']) {
                     return Err(format!("a bad attribute name in <{name}"));
@@ -154,7 +200,12 @@ pub(crate) fn tokens(html: &str) -> Result<Vec<Token>, String> {
 }
 
 fn strings(value: &Value) -> Vec<&str> {
-    value.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect()
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect()
 }
 
 /// Whether `value` is allowed by the rule of this name, read from the allow list.
@@ -165,17 +216,26 @@ fn value_is_allowed(list: &Value, rule: &str, value: &str, images: usize) -> boo
         "webUrl" => {
             value.chars().count() as u64 <= params["maxLength"].as_u64().unwrap()
                 && !value.chars().any(|c| {
-                    params["forbiddenCodePointRanges"].as_array().unwrap().iter().any(|r| {
-                        (r[0].as_u64().unwrap()..=r[1].as_u64().unwrap()).contains(&u64::from(u32::from(c)))
-                    })
+                    params["forbiddenCodePointRanges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| {
+                            (r[0].as_u64().unwrap()..=r[1].as_u64().unwrap())
+                                .contains(&u64::from(u32::from(c)))
+                        })
                 })
-                && strings(&params["schemes"]).iter().any(|s| value.to_ascii_lowercase().starts_with(&format!("{s}://")))
-                && url::Url::parse(value).is_ok_and(|u| u.username().is_empty() && u.password().is_none())
+                && strings(&params["schemes"])
+                    .iter()
+                    .any(|s| value.to_ascii_lowercase().starts_with(&format!("{s}://")))
+                && url::Url::parse(value)
+                    .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
         }
         "imageRef" => value
             .strip_prefix(params["prefix"].as_str().unwrap())
             .is_some_and(|n| (0..images).any(|i| n == i.to_string())),
-        "span" => (params["min"].as_u64().unwrap()..=params["max"].as_u64().unwrap()).any(|i| value == i.to_string()),
+        "span" => (params["min"].as_u64().unwrap()..=params["max"].as_u64().unwrap())
+            .any(|i| value == i.to_string()),
         other => panic!("a rule the checker does not know: {other}"),
     }
 }
@@ -244,24 +304,56 @@ fn every_valid_vector_is_read_as_the_vector_says() {
         let bytes = container_of(case);
         let clip = read(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let expect = &case["expect"];
-        assert_eq!(clip.images.len() as u64, expect["imageCount"].as_u64().unwrap(), "{name}");
+        assert_eq!(
+            clip.images.len() as u64,
+            expect["imageCount"].as_u64().unwrap(),
+            "{name}"
+        );
         match expect["fragment"].as_str() {
             Some(fragment) => assert_eq!(clip.fragment, fragment, "{name}"),
             None => {
-                assert_eq!(clip.fragment.len() as u64, expect["fragmentBytes"].as_u64().unwrap(), "{name}");
-                assert_eq!(crate::crypto::sha256_bytes(clip.fragment.as_bytes()), expect["fragmentSha256"].as_str().unwrap(), "{name}");
+                assert_eq!(
+                    clip.fragment.len() as u64,
+                    expect["fragmentBytes"].as_u64().unwrap(),
+                    "{name}"
+                );
+                assert_eq!(
+                    crate::crypto::sha256_bytes(clip.fragment.as_bytes()),
+                    expect["fragmentSha256"].as_str().unwrap(),
+                    "{name}"
+                );
             }
         }
         let each = &expect["eachImage"];
         for (i, image) in clip.images.iter().enumerate() {
-            let want = if each.is_null() { &expect["images"][i] } else { each };
-            assert_eq!(image.len() as u64, want["size"].as_u64().unwrap(), "{name} image {i}");
-            assert_eq!(crate::crypto::sha256_bytes(image), want["sha256"].as_str().unwrap(), "{name} image {i}");
+            let want = if each.is_null() {
+                &expect["images"][i]
+            } else {
+                each
+            };
+            assert_eq!(
+                image.len() as u64,
+                want["size"].as_u64().unwrap(),
+                "{name} image {i}"
+            );
+            assert_eq!(
+                crate::crypto::sha256_bytes(image),
+                want["sha256"].as_str().unwrap(),
+                "{name} image {i}"
+            );
             assert_eq!(image_type(image), want["type"].as_str(), "{name} image {i}");
         }
         if let Some(cleaned) = expect["cleaned"].as_str() {
-            let shown: Vec<bool> = clip.images.iter().map(|i| image_type(i).is_some()).collect();
-            assert_eq!(tokens(&clean(clip.fragment, &shown)), tokens(cleaned), "{name}: cleaned");
+            let shown: Vec<bool> = clip
+                .images
+                .iter()
+                .map(|i| image_type(i).is_some())
+                .collect();
+            assert_eq!(
+                tokens(&clean(clip.fragment, &shown)),
+                tokens(cleaned),
+                "{name}: cleaned"
+            );
         }
     }
 }
@@ -273,19 +365,42 @@ fn every_broken_vector_is_refused_as_damaged() {
     assert_eq!(broken.len(), 18);
     for case in broken {
         let name = case["name"].as_str().unwrap();
-        assert_eq!(read(&container_of(case)).map(|_| ()), Err(EnvelopeError::Damaged), "{name}");
+        assert_eq!(
+            read(&container_of(case)).map(|_| ()),
+            Err(EnvelopeError::Damaged),
+            "{name}"
+        );
     }
 }
 
 #[test]
 fn the_formatting_pattern_counts_any_case_and_every_separator_the_list_names() {
     let tags = |one: &str, n: usize| container(one.repeat(n).as_bytes(), &[]);
-    for one in ["<B x>", "<fOnT\tx>", "<strong\nx>", "<em/x>", "<tt\rx>", "<u\u{c}x>", "<nobr >"] {
+    for one in [
+        "<B x>",
+        "<fOnT\tx>",
+        "<strong\nx>",
+        "<em/x>",
+        "<tt\rx>",
+        "<u\u{c}x>",
+        "<nobr >",
+    ] {
         assert!(read(&tags(one, 10)).is_ok(), "{one:?}");
-        assert_eq!(read(&tags(one, 11)).map(|_| ()), Err(EnvelopeError::Damaged), "{one:?}");
+        assert_eq!(
+            read(&tags(one, 11)).map(|_| ()),
+            Err(EnvelopeError::Damaged),
+            "{one:?}"
+        );
     }
     // Not a formatting start tag with an attribute: not counted, however many.
-    for one in ["<b>", "<blockquote x>", "<br x>", "</b x>", "< b x>", "<ſ x>"] {
+    for one in [
+        "<b>",
+        "<blockquote x>",
+        "<br x>",
+        "</b x>",
+        "< b x>",
+        "<ſ x>",
+    ] {
         assert!(read(&tags(one, 11)).is_ok(), "{one:?}");
     }
 }
@@ -296,7 +411,11 @@ fn the_formatting_pattern_counts_any_case_and_every_separator_the_list_names() {
 fn the_inputs_of_review_359_that_exhaust_a_parser_are_refused_before_parsing() {
     for (n, m) in [(500, 500), (1000, 1000), (4000, 4000), (24_500, 24_500)] {
         let fragment = format!("<p>{}{}", "<b x=i>".repeat(n), "<p>x".repeat(m));
-        assert_eq!(read(&container(fragment.as_bytes(), &[])).map(|_| ()), Err(EnvelopeError::Damaged), "{n} and {m}");
+        assert_eq!(
+            read(&container(fragment.as_bytes(), &[])).map(|_| ()),
+            Err(EnvelopeError::Damaged),
+            "{n} and {m}"
+        );
     }
 }
 
@@ -313,7 +432,10 @@ fn every_fragment_comes_out_inside_the_allow_list_and_equal_to_its_output() {
             Ok(found) => {
                 let outside = outside_the_list(&found, 3);
                 if !outside.is_empty() {
-                    wrong.push(format!("{id}: outside the list: {}", outside[..outside.len().min(3)].join(", ")));
+                    wrong.push(format!(
+                        "{id}: outside the list: {}",
+                        outside[..outside.len().min(3)].join(", ")
+                    ));
                 }
                 if let Some(output) = &output {
                     compared += 1;
@@ -325,19 +447,31 @@ fn every_fragment_comes_out_inside_the_allow_list_and_equal_to_its_output() {
         }
     }
     assert!(compared > 0);
-    assert!(wrong.is_empty(), "{} findings over 144 fragments:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} findings over 144 fragments:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 #[test]
 fn an_image_is_shown_only_when_its_number_is_one_of_the_shown_images() {
-    let input = r#"<img src="image:0" alt="a"><img src="image:1" alt="b"><img src="image:2" alt="c">"#;
-    assert_eq!(tokens(&clean(input, &[false, true])), tokens(r#"a<img src="image:1" alt="b">c"#));
+    let input =
+        r#"<img src="image:0" alt="a"><img src="image:1" alt="b"><img src="image:2" alt="c">"#;
+    assert_eq!(
+        tokens(&clean(input, &[false, true])),
+        tokens(r#"a<img src="image:1" alt="b">c"#)
+    );
 }
 
 #[test]
 fn the_text_of_a_removed_image_is_decoded_once_and_escaped_once() {
     for (input, want) in [
-        (r#"<img alt="&amp;lt;b&amp;gt; &quot;q&quot; &amp;amp; &lt;i&gt;">"#, r#"&amp;lt;b&amp;gt; "q" &amp;amp; &lt;i&gt;"#),
+        (
+            r#"<img alt="&amp;lt;b&amp;gt; &quot;q&quot; &amp;amp; &lt;i&gt;">"#,
+            r#"&amp;lt;b&amp;gt; "q" &amp;amp; &lt;i&gt;"#,
+        ),
         (r#"<img alt='a > b "> c'>x"#, r#"a &gt; b "&gt; cx"#),
         ("<img alt=\"a&nbsp;b\">", "a&nbsp;b"),
         (r#"<img title="alt=&quot;no&quot;" src="x">z"#, "z"),
@@ -369,14 +503,32 @@ fn the_yes_or_no_parts_of_the_embedded_list_are_those_the_code_does() {
     assert_eq!(required["img"]["otherwise"], "removeElementAndKeepText");
 }
 
+/// The serializer writes `>` in a value as `&gt;` today; one that did not must not end a tag there.
+#[test]
+fn a_tag_ends_at_the_first_gt_outside_quotes() {
+    let rewritten = super::markup::rewrite_start_tags(r#"<img alt="a > b <c>">x"#, |tag, out| {
+        out.push_str(tag.value("alt").unwrap());
+        true
+    });
+    assert_eq!(rewritten, "a > b <c>x");
+}
+
 // ── The saved file (contract section 6) ──────────────────────────────────────
 
 /// The head and the tail as the data file gives them, the two placeholders filled.
 pub(crate) fn fixed_parts() -> (String, String) {
     let parts = json(DOCUMENT_JSON);
     let head = parts["head"].as_str().unwrap();
-    assert_eq!((head.matches("{policy}").count(), head.matches("{style}").count()), (1, 1));
-    let head = head.replace("{policy}", parts["policy"].as_str().unwrap()).replace("{style}", parts["style"].as_str().unwrap());
+    assert_eq!(
+        (
+            head.matches("{policy}").count(),
+            head.matches("{style}").count()
+        ),
+        (1, 1)
+    );
+    let head = head
+        .replace("{policy}", parts["policy"].as_str().unwrap())
+        .replace("{style}", parts["style"].as_str().unwrap());
     (head, parts["tail"].as_str().unwrap().to_owned())
 }
 
@@ -391,40 +543,73 @@ fn the_fixed_head_allows_no_script_no_request_and_no_form_and_our_one_style_by_i
     let policy = format!("default-src 'none'; img-src data:; style-src 'sha256-{hash}'; form-action 'none'; base-uri 'none'");
     assert_eq!(parts["policy"].as_str().unwrap(), policy);
     let (head, tail) = fixed_parts();
-    assert!(head.contains(&format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">")));
+    assert!(head.contains(&format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">"
+    )));
     assert!(head.contains("<meta name=\"referrer\" content=\"no-referrer\">"));
     assert!(head.contains(&format!("<style>{style}</style>")));
-    assert!(head.find("Content-Security-Policy").unwrap() < head.find("<style>").unwrap(), "the policy comes before what it governs");
-    assert!(style.contains("overflow-x:auto") && style.contains("max-width:100%") && style.contains("color-scheme:light"));
+    assert!(
+        head.find("Content-Security-Policy").unwrap() < head.find("<style>").unwrap(),
+        "the policy comes before what it governs"
+    );
+    assert!(
+        style.contains("overflow-x:auto")
+            && style.contains("max-width:100%")
+            && style.contains("color-scheme:light")
+    );
     for outside in ["url(", "@import", "://", "<script", "refresh", "<link"] {
-        assert!(!head.contains(outside) && !tail.contains(outside), "{outside}");
+        assert!(
+            !head.contains(outside) && !tail.contains(outside),
+            "{outside}"
+        );
     }
 }
 
 /// What the file holds between the head and the tail: the fragment of the file, and no more.
 pub(crate) fn body_of(file: &str) -> &str {
     let (head, tail) = fixed_parts();
-    file.strip_prefix(head.as_str()).and_then(|rest| rest.strip_suffix(tail.as_str())).expect("the fixed head and tail")
+    file.strip_prefix(head.as_str())
+        .and_then(|rest| rest.strip_suffix(tail.as_str()))
+        .expect("the fixed head and tail")
 }
 
 #[test]
 fn the_saved_file_of_every_fragment_holds_the_policy_and_names_no_address_outside_a_link() {
     let images: [&[u8]; 3] = [PNG, b"\xff\xd8\xff-jpeg-", b"GIF89a-gif-"];
-    let embedded: Vec<String> = images.iter().zip(["png", "jpeg", "gif"]).map(|(i, t)| format!("data:image/{t};base64,{}", B64.encode(i))).collect();
+    let embedded: Vec<String> = images
+        .iter()
+        .zip(["png", "jpeg", "gif"])
+        .map(|(i, t)| format!("data:image/{t};base64,{}", B64.encode(i)))
+        .collect();
     for (id, input, _) in fragments() {
-        let file = document(&Clip { fragment: &input, images: images.to_vec() });
+        let file = document(&Clip {
+            fragment: &input,
+            images: images.to_vec(),
+        });
         let body = body_of(&file);
         // Put back what the file may add, so that what is left is held to the allow list.
         let mut found = tokens(body).unwrap_or_else(|e| panic!("{id}: {e}"));
         for token in &mut found {
-            let Token::Start(name, attributes) = token else { continue };
+            let Token::Start(name, attributes) = token else {
+                continue;
+            };
             if name == "a" {
-                let rel = attributes.iter().position(|(k, _)| k == "rel").unwrap_or_else(|| panic!("{id}: a link with no rel"));
+                let rel = attributes
+                    .iter()
+                    .position(|(k, _)| k == "rel")
+                    .unwrap_or_else(|| panic!("{id}: a link with no rel"));
                 assert_eq!(attributes.remove(rel).1, "noopener noreferrer", "{id}");
             }
             if name == "img" {
-                let src = &mut attributes.iter_mut().find(|(k, _)| k == "src").unwrap_or_else(|| panic!("{id}: an image with no src")).1;
-                let n = embedded.iter().position(|e| e == src).unwrap_or_else(|| panic!("{id}: an image that is not embedded: {src:.60}"));
+                let src = &mut attributes
+                    .iter_mut()
+                    .find(|(k, _)| k == "src")
+                    .unwrap_or_else(|| panic!("{id}: an image with no src"))
+                    .1;
+                let n = embedded
+                    .iter()
+                    .position(|e| e == src)
+                    .unwrap_or_else(|| panic!("{id}: an image that is not embedded: {src:.60}"));
                 *src = format!("image:{n}");
             }
         }
@@ -437,7 +622,10 @@ fn the_saved_file_of_every_fragment_holds_the_policy_and_names_no_address_outsid
 fn a_link_of_the_clip_gets_our_rel_and_no_attribute_of_its_own() {
     let input = r#"<a href="https://example.test/" rel="opener" target="_top" referrerpolicy="unsafe-url" ping="https://example.test/p">x</a><a>y</a>"#;
     assert_eq!(
-        body_of(&document(&Clip { fragment: input, images: Vec::new() })),
+        body_of(&document(&Clip {
+            fragment: input,
+            images: Vec::new()
+        })),
         r#"<a href="https://example.test/" rel="noopener noreferrer">x</a><a rel="noopener noreferrer">y</a>"#
     );
 }
@@ -445,7 +633,10 @@ fn a_link_of_the_clip_gets_our_rel_and_no_attribute_of_its_own() {
 #[test]
 fn text_that_looks_like_an_image_or_a_link_is_left_as_text_in_the_saved_file() {
     let input = r#"<p title="&lt;a href=&quot;x&quot;&gt; src=&quot;image:0&quot;">&lt;a&gt;&lt;img src="image:0"&gt;</p>"#;
-    let file = document(&Clip { fragment: input, images: vec![PNG] });
+    let file = document(&Clip {
+        fragment: input,
+        images: vec![PNG],
+    });
     assert!(!body_of(&file).contains("data:image"), "{}", body_of(&file));
     assert!(!body_of(&file).contains("noopener"), "{}", body_of(&file));
 }
@@ -503,11 +694,15 @@ pub(crate) async fn html_core(share_id: &str, password: &str, body: &[u8]) -> wi
         .respond_with(move |r: &Request| {
             let sent: Value = serde_json::from_slice(&r.body).unwrap();
             if sent["proof"] != proof.password_proof.as_str() {
-                ResponseTemplate::new(401).set_body_json(serde_json::json!({"code": "wrong_password", "retryAfterSeconds": 5}))
+                ResponseTemplate::new(401).set_body_json(
+                    serde_json::json!({"code": "wrong_password", "retryAfterSeconds": 5}),
+                )
             } else if sent["accepts"] == serde_json::json!(["html"]) {
                 ResponseTemplate::new(200).set_body_json(opened.clone())
             } else {
-                ResponseTemplate::new(409).set_body_json(serde_json::json!({"code": "type_not_accepted", "contentType": "html"}))
+                ResponseTemplate::new(409).set_body_json(
+                    serde_json::json!({"code": "type_not_accepted", "contentType": "html"}),
+                )
             }
         })
         .mount(&server)

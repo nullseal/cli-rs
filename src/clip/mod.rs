@@ -10,9 +10,9 @@ mod markup;
 
 #[cfg(test)]
 pub use clean::clean;
+pub use container::read;
 #[cfg(test)]
 pub use container::{image_type, Clip};
-pub use container::read;
 pub use document::document;
 
 #[cfg(test)]
