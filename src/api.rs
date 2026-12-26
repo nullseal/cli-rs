@@ -30,6 +30,13 @@ pub enum ApiError {
     /// was not even looked at.
     #[error("{}", crate::answers::wait_running_message(*.retry_after_secs))]
     RetryLater { retry_after_secs: Option<u64> },
+    /// 409 `type_not_accepted` naming `html` on a first `open` (contract html-share §2): the password
+    /// was right and nothing was consumed; the caller repeats the `open`, saying it accepts the type.
+    #[error("The share's type was not accepted.")]
+    HtmlNotAccepted,
+    /// The same 409 naming a type this build does not know.
+    #[error("{}", crate::answers::NEWER_VERSION_NEEDED)]
+    NewerVersionNeeded,
     /// 409 `share_id_taken` on a create (task 191): the ID the creator proposed is in
     /// use. The creator tries another, at most three times in all.
     #[error("The server says the proposed share ID is already taken.")]

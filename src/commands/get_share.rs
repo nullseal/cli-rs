@@ -69,7 +69,12 @@ pub async fn open(
     let proof = derive_share_proof(&password, proof_metadata).map_err(|e| anyhow!("{e}"))?;
 
     super::log::event("opening the share");
-    let opened = client.open_share(share_id, &proof).await.map_err(call_error)?;
+    let opened = match client.open_share(share_id, &proof).await {
+        // A web clip (contract html-share §2): once more, and only this once, saying it is accepted.
+        Err(ApiError::HtmlNotAccepted) => client.open_html_share(share_id, &proof).await,
+        first => first,
+    }
+    .map_err(call_error)?;
 
     let spinner = super::display::Spinner::start("Decrypting…");
     let decrypted = decrypt_bytes(&opened.encrypted_payload, &opened.encryption_metadata, &password)
@@ -889,6 +894,111 @@ mod tests {
         let ran = go(&f, ID, Some(PASSWORD), "", Some(out.path().to_str().unwrap().to_owned())).await;
         assert!(ran.result.unwrap_err().downcast_ref::<EnvelopeError>().is_none());
         assert!(snapshot(out.path()).is_empty());
+    }
+
+    // ── Task 364: a web clip (`html` share) ──────────────────────────────
+
+    use crate::clip::tests::open_bodies;
+
+    fn out_dir() -> (tempfile::TempDir, String) {
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_str().unwrap().to_owned();
+        (out, dir)
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    async fn get_from(server: &MockServer, id: &str, dir: &str) -> (anyhow::Result<()>, Vec<String>) {
+        let mut printed = Vec::new();
+        let result = get::run(
+            id,
+            Some(PASSWORD.to_owned()),
+            &mut String::new,
+            Some(dir.to_owned()),
+            Some(server.uri()),
+            false,
+            ExtractOpts::default(),
+            &mut |s| printed.push(s.to_owned()),
+        )
+        .await;
+        (result, printed)
+    }
+
+
+    /// An `open` that answers every request with `answer`.
+    async fn core_that_answers_open(answer: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        let mut access = share_access();
+        access["proofMetadata"] = serde_json::to_value(create_share_proof(PASSWORD).proof_metadata).unwrap();
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(access)).mount(&server).await;
+        Mock::given(method("POST")).respond_with(answer).mount(&server).await;
+        server
+    }
+
+    fn not_accepted(content_type: Value) -> ResponseTemplate {
+        ResponseTemplate::new(409).set_body_json(json!({"code": "type_not_accepted", "contentType": content_type}))
+    }
+
+
+    #[tokio::test]
+    async fn a_share_that_is_not_a_clip_is_opened_once_and_never_told_what_the_client_accepts() {
+        for share in [text("text", "x"), text("password", "x"), file_share("a.txt", "text/plain", b"x")] {
+            let (f, proof) = fake_with(ID, &share, share_access(), wrong_proof(5), PASSWORD).await;
+            let (_out, dir) = out_dir();
+            get_from(&f.server, ID, &dir).await.0.unwrap();
+            assert_eq!(open_bodies(&f.server).await, [json!({"proof": proof})]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_409_that_names_a_type_this_build_does_not_know_says_so_and_asks_no_second_time() {
+        for name in ["video", "html5", "HTML", "", "sync", "x\u{1b}[2J"] {
+            let server = core_that_answers_open(not_accepted(json!(name))).await;
+            let (out, dir) = out_dir();
+            let (result, printed) = get_from(&server, ID, &dir).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "This share needs a newer version of NullSeal. It was not used up.",
+                "{name:?}"
+            );
+            assert_eq!(open_bodies(&server).await.len(), 1, "{name:?}: no second request");
+            assert!(printed.is_empty());
+            assert!(files_in(out.path()).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn every_other_409_is_handled_as_it_is_today() {
+        for (label, answer) in [
+            ("no body", ResponseTemplate::new(409)),
+            ("another code", ResponseTemplate::new(409).set_body_json(json!({"code": "share_id_taken", "contentType": "video"}))),
+            ("no type named", ResponseTemplate::new(409).set_body_json(json!({"code": "type_not_accepted"}))),
+            ("a number for the type", not_accepted(json!(7))),
+            ("a type every build knows", not_accepted(json!("text"))),
+            ("a type every build knows", not_accepted(json!("password"))),
+            ("a type every build knows", not_accepted(json!("file"))),
+        ] {
+            let server = core_that_answers_open(answer).await;
+            let (_out, dir) = out_dir();
+            let shown = get_from(&server, ID, &dir).await.0.unwrap_err().to_string();
+            assert!(shown.starts_with(&format!("server returned HTTP 409 for {}", server.uri())), "{label}: {shown}");
+            assert!(shown.contains("Hint: run `nullseal check server`"), "{label}: {shown}");
+            assert_eq!(open_bodies(&server).await.len(), 1, "{label}: no second request");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_409_is_not_answered_with_a_third_request() {
+        let server = core_that_answers_open(not_accepted(json!("html"))).await;
+        let (out, dir) = out_dir();
+        let shown = get_from(&server, ID, &dir).await.0.unwrap_err().to_string();
+        assert!(shown.starts_with("server returned HTTP 409"), "{shown}");
+        assert_eq!(open_bodies(&server).await.len(), 2);
+        assert!(files_in(out.path()).is_empty());
     }
 
     // ── The leak canary ──────────────────────────────────────────────────
