@@ -46,6 +46,7 @@
     "lessThanSigns": 50000,
     "formattingTagsWithAttributes": 10,
     "formattingTagPattern": "<(b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)[\\t\\n\\f\\r /]",
-    "formattingTagPatternCase": "asciiAnyCase"
+    "formattingTagPatternCase": "asciiAnyCase",
+    "imageBytesShown": 16777216
   }
 }

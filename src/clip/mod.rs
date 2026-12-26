@@ -7,6 +7,7 @@ mod container;
 mod document;
 mod list;
 mod markup;
+mod shown;
 
 #[cfg(test)]
 pub use clean::clean;

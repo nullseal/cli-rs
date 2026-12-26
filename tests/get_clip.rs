@@ -305,3 +305,106 @@ async fn a_text_a_password_and_a_file_open_exactly_as_before() {
         b"file bytes"
     );
 }
+
+/// What one run of the binary cost: from the moment core was asked to `open` to its end, and its peak
+/// memory (Linux only; 0 elsewhere).
+struct Cost {
+    out: Output,
+    after_open: std::time::Duration,
+    peak_kib: u64,
+}
+
+async fn measured(server: &MockServer, args: &[&str]) -> Cost {
+    let binary = env!("CARGO_BIN_EXE_nullseal");
+    let mut child = tokio::process::Command::new(binary)
+        .args(args)
+        .envs([
+            ("CLI_APPS_CORE_URL", server.uri()),
+            ("NO_PROXY", "127.0.0.1".to_owned()),
+            ("no_proxy", "127.0.0.1".to_owned()),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let proc = format!("/proc/{}/status", child.id().unwrap());
+    let (mut peak_kib, mut opened) = (0u64, None);
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        while child.try_wait().unwrap().is_none() {
+            if let Ok(status) = std::fs::read_to_string(&proc) {
+                let high = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+                let kib = high.and_then(|l| l.trim().trim_end_matches(" kB").parse().ok());
+                peak_kib = peak_kib.max(kib.unwrap_or(0));
+            }
+            if opened.is_none() && seen(server).await.iter().any(|r| r.contains("/open ")) {
+                opened = Some(std::time::Instant::now());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("nullseal did not finish within 120 s");
+    let after_open = opened.map_or(std::time::Duration::ZERO, |at| at.elapsed());
+    let out = child.wait_with_output().await.unwrap();
+    Cost {
+        out,
+        after_open,
+        peak_kib,
+    }
+}
+
+/// Task 364 review, M1: a 1 MiB image named 16 times is saved; named 17 times, or 1,000, the clip is
+/// refused as damaged, under 100 MiB of memory.
+#[tokio::test]
+async fn an_image_named_past_16_mib_is_refused_quickly_with_little_memory() {
+    let mut image = PNG.to_vec();
+    image.resize(1024 * 1024, 0);
+    let plain = r#"<img src="image:0">"#;
+    // The second recipe hides each `img` from a count of the raw text: the count at each embed refuses it.
+    let hidden = r#"<style><!--</style><img src="image:0">-->"#;
+    for (recipe, names) in [
+        (plain, 16usize),
+        (plain, 17),
+        (plain, 1_000),
+        (hidden, 1_000),
+    ] {
+        let fragment = recipe.repeat(names);
+        let server = core("html", "", &container(&fragment, &[&image]), None).await;
+        let out_dir = tempfile::tempdir().unwrap();
+        let dir = out_dir.path().to_str().unwrap();
+        let cost = measured(&server, &["get", ID, "-p", PASSWORD, "-o", dir]).await;
+        let err = text(&cost.out.stderr);
+        let files = std::fs::read_dir(out_dir.path()).unwrap().count();
+        if names == 16 {
+            assert_eq!(cost.out.status.code(), Some(0), "{err}");
+            assert_eq!(files, 1, "{err}");
+            continue;
+        }
+        assert_eq!(cost.out.status.code(), Some(1), "{names}: {err}");
+        assert!(
+            err.contains("not in the expected form, so nothing was saved"),
+            "{names}: {err}"
+        );
+        assert_eq!(files, 0, "{names}");
+        eprintln!(
+            "{names} names: {:?} after open, peak {} KiB",
+            cost.after_open, cost.peak_kib
+        );
+        // Not the second: this test's binary is unoptimised, and reading core's 1.4 MB answer alone takes
+        // most of one. The reader's own second is held in `clip::tests`; this bounds a hang.
+        assert!(
+            cost.after_open < std::time::Duration::from_secs(20),
+            "{names}: {:?}",
+            cost.after_open
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                cost.peak_kib > 0 && cost.peak_kib < 100 * 1024,
+                "{names}: {} KiB",
+                cost.peak_kib
+            );
+        }
+    }
+}

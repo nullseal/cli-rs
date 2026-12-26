@@ -98,6 +98,8 @@ pub(super) struct Limits {
     pub less_than_signs: usize,
     pub formatting_tags_with_attributes: usize,
     pub formatting_tag_pattern: String,
+    /// The most bytes of images a fragment may show, each counted at every `img` that names it.
+    pub image_bytes_shown: usize,
 }
 
 fn from_hex<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {

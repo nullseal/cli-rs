@@ -8,6 +8,7 @@
 //! fragment, and is the refusal of a damaged share.
 
 use super::list::{FORMATTING_TAG, LIST};
+use super::shown;
 use crate::envelope::EnvelopeError;
 
 const MAGIC: &[u8; 4] = b"NSC1";
@@ -20,8 +21,9 @@ pub struct Clip<'a> {
 
 /// Read a container, or refuse it as damaged.
 pub fn read(body: &[u8]) -> Result<Clip<'_>, EnvelopeError> {
+    let limit = LIST.limits.image_bytes_shown;
     parts(body)
-        .filter(|clip| bounded(clip.fragment))
+        .filter(|clip| bounded(clip.fragment) && shown::within(clip.fragment, &clip.images, limit))
         .ok_or(EnvelopeError::Damaged)
 }
 

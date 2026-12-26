@@ -80,10 +80,13 @@ pub(crate) fn container_of(case: &Value) -> Vec<u8> {
 
 #[test]
 fn the_copies_of_the_data_files_have_the_hashes_of_their_readme() {
+    // Task 364's fix pass: this copy has the one key the shared file gets with task 372. Without its
+    // line it is the shared file the other two were copied with.
+    let shared = ALLOW_LIST_JSON.replace(",\n    \"imageBytesShown\": 16777216", "");
     for (name, copy, hash) in [
         (
             "allow-list.json",
-            ALLOW_LIST_JSON,
+            shared.as_str(),
             "5e3e44e620819101388527c02853ceb7ce612dc40e65a46e211234c659f75082",
         ),
         (
@@ -419,6 +422,172 @@ fn the_inputs_of_review_359_that_exhaust_a_parser_are_refused_before_parsing() {
     }
 }
 
+// ── Images shown more than once (contract section 5) ─────────────────────────
+
+/// A PNG of exactly 1 MiB: named 16 times it is the most a fragment may show.
+pub(crate) fn mib_png() -> Vec<u8> {
+    let mut image = PNG.to_vec();
+    image.resize(1024 * 1024, 0);
+    image
+}
+
+fn reads(images: &[&[u8]], fragment: &str) -> bool {
+    match read(&container(fragment.as_bytes(), images)) {
+        Ok(_) => true,
+        Err(e) => {
+            assert_eq!(e, EnvelopeError::Damaged);
+            false
+        }
+    }
+}
+
+#[test]
+fn the_images_a_fragment_shows_are_summed_over_every_place_and_16_mib_is_the_most() {
+    let mib = mib_png();
+    let svg = {
+        let mut image = b"<svg".to_vec();
+        image.resize(1024 * 1024, b' ');
+        image
+    };
+    let one = r#"<img src="image:0">"#;
+    assert!(reads(&[&mib], &one.repeat(16)));
+    assert!(!reads(&[&mib], &one.repeat(17)));
+    assert!(!reads(&[&mib], &one.repeat(1_000)));
+    // Whatever the image's type: this one is never shown.
+    assert!(!reads(&[&svg], &one.repeat(17)));
+    // Over all images together, to the byte.
+    let two = format!("{}{}", one.repeat(8), r#"<img src="image:1">"#.repeat(8));
+    assert!(reads(&[&mib, &mib], &two));
+    let over = format!(r#"{two}<img src="image:2">"#);
+    assert!(!reads(&[&mib, &mib, b"x"], &over));
+}
+
+/// The refusal costs the reader no time and no copy of the image, however many places name it.
+#[test]
+fn a_clip_that_names_its_image_too_often_is_refused_by_the_reader_within_a_second() {
+    let mib = mib_png();
+    for names in [17, 1_000, 49_999] {
+        let bytes = container(r#"<img src="image:0">"#.repeat(names).as_bytes(), &[&mib]);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read(&bytes).map(|_| ()),
+            Err(EnvelopeError::Damaged),
+            "{names}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{names}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// The count is one pass over the text, whatever it holds: comments, tags that never end, quotes that
+/// never close.
+#[test]
+fn the_count_of_images_shown_is_one_pass_over_any_fragment() {
+    let mib = mib_png();
+    for fragment in [
+        "<!---->".repeat(49_999) + &"x".repeat(600_000),
+        "<!-- ".repeat(49_999) + &"-".repeat(600_000),
+        "<!x".repeat(49_999) + &"x".repeat(600_000),
+        "<p a ".repeat(49_999) + &"x ".repeat(300_000),
+        "<p a='".repeat(49_999) + &"x".repeat(600_000),
+    ] {
+        let bytes = container(fragment.as_bytes(), &[&mib]);
+        let started = std::time::Instant::now();
+        assert!(read(&bytes).is_ok(), "{}", &fragment[..20]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{}: {:?}",
+            &fragment[..20],
+            started.elapsed()
+        );
+    }
+}
+
+/// Whether the cleaned fragment holds an `img` of image 0 (not merely text that quotes one).
+fn shows_image_0(fragment: &str) -> bool {
+    let image = ("src".to_owned(), "image:0".to_owned());
+    tokens(&clean(fragment, &[true]))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(t, Token::Start(name, attributes) if name == "img" && attributes.contains(&image)))
+}
+
+/// What a parser does not read as an `img` naming that image is not counted, and the cleaner shows
+/// that it does not.
+#[test]
+fn only_an_img_whose_src_is_image_n_below_the_count_is_counted() {
+    let mib = mib_png();
+    for one in [
+        r#"<img src="image:00">"#,
+        r#"<img src="image:01">"#,
+        r#"<img src="image:1">"#,
+        r#"<img src="image:99999999999999999999">"#,
+        r#"<img src="image:0x">"#,
+        r#"<img src=" image:0">"#,
+        r#"<img src="IMAGE:0">"#,
+        r#"<img alt="image:0">"#,
+        r#"<img alt='<img src="image:0">'>"#,
+        r#"<img data-src="image:0">"#,
+        r#"<img src="x" src="image:0">"#,
+        r#"<p src="image:0">"#,
+        r#"<imgx src="image:0">"#,
+        r#"</img src="image:0">"#,
+        r#"<!-- <img src="image:0"> -->"#,
+        r#"<!-- - -- <img src="image:0"> --!>"#,
+        r#"&lt;img src="image:0">"#,
+    ] {
+        assert!(reads(&[&mib], &one.repeat(40)), "{one}");
+        assert!(!shows_image_0(one), "{one}: the cleaner shows it");
+    }
+}
+
+/// Every other spelling a parser reads as that `img` is counted, and the cleaner shows that it is one.
+#[test]
+fn a_spelling_the_parser_reads_as_an_img_of_that_image_is_counted() {
+    let mib = mib_png();
+    for one in [
+        r#"<img src=image:0>"#,
+        r#"<IMG SRC='image:0'>"#,
+        "<img\n\tsrc = \"image:0\">",
+        r#"<img/src="image:0"/>"#,
+        r#"<img alt=">" title='<' src="image:0">"#,
+        r#"<img src="image:&#48;">"#,
+        r#"<img src="&#x69;mage&colon;0">"#,
+        r#"<image src="image:0">"#,
+        r#"<!--><img src="image:0">"#,
+        r#"<!--x--!><img src="image:0">"#,
+        r#"<!x><img src="image:0">"#,
+        r#"</p a=">"><img src="image:0">"#,
+    ] {
+        assert!(!reads(&[&mib], &one.repeat(17)), "{one}");
+        assert!(shows_image_0(one), "{one}: the cleaner does not show it");
+    }
+}
+
+/// Markup a parser reads otherwise than a count of the raw text does: `style` ends first, so the `img`
+/// is real although it stands in what looks like a comment. The count at each embed refuses it, and
+/// embeds no more than the limit on the way.
+#[test]
+fn an_img_hidden_from_the_raw_count_is_counted_where_it_is_embedded() {
+    let mib = mib_png();
+    let one = r#"<style><!--</style><img src="image:0">-->"#;
+    let (sixteen, more) = (one.repeat(16), one.repeat(17));
+    assert!(reads(&[&mib], &more), "the raw count does not see it");
+    let saved = document(&Clip {
+        fragment: &sixteen,
+        images: vec![&mib],
+    });
+    assert_eq!(saved.unwrap().matches("data:image/png").count(), 16);
+    let refused = document(&Clip {
+        fragment: &more,
+        images: vec![&mib],
+    });
+    assert_eq!(refused.map(|_| ()), Err(EnvelopeError::Damaged));
+}
+
 /// Task 364 review, m1: an image of no known type is turned into its text, never left as an `img` with an
 /// empty address.
 #[test]
@@ -426,7 +595,8 @@ fn an_image_of_no_known_type_leaves_its_text_and_no_img() {
     let file = document(&Clip {
         fragment: r#"<img src="image:0" alt="gone">"#,
         images: vec![b"<svg onload=x()>"],
-    });
+    })
+    .unwrap();
     assert_eq!(body_of(&file), "gone");
 }
 
@@ -596,7 +766,8 @@ fn the_saved_file_of_every_fragment_holds_the_policy_and_names_no_address_outsid
         let file = document(&Clip {
             fragment: &input,
             images: images.to_vec(),
-        });
+        })
+        .unwrap();
         let body = body_of(&file);
         // Put back what the file may add, so that what is left is held to the allow list.
         let mut found = tokens(body).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -633,10 +804,13 @@ fn the_saved_file_of_every_fragment_holds_the_policy_and_names_no_address_outsid
 fn a_link_of_the_clip_gets_our_rel_and_no_attribute_of_its_own() {
     let input = r#"<a href="https://example.test/" rel="opener" target="_top" referrerpolicy="unsafe-url" ping="https://example.test/p">x</a><a>y</a>"#;
     assert_eq!(
-        body_of(&document(&Clip {
-            fragment: input,
-            images: Vec::new()
-        })),
+        body_of(
+            &document(&Clip {
+                fragment: input,
+                images: Vec::new()
+            })
+            .unwrap()
+        ),
         r#"<a href="https://example.test/" rel="noopener noreferrer">x</a><a rel="noopener noreferrer">y</a>"#
     );
 }
@@ -647,7 +821,8 @@ fn text_that_looks_like_an_image_or_a_link_is_left_as_text_in_the_saved_file() {
     let file = document(&Clip {
         fragment: input,
         images: vec![PNG],
-    });
+    })
+    .unwrap();
     assert!(!body_of(&file).contains("data:image"), "{}", body_of(&file));
     assert!(!body_of(&file).contains("noopener"), "{}", body_of(&file));
 }

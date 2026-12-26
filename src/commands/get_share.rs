@@ -1077,7 +1077,7 @@ mod tests {
             assert_eq!(files_in(out.path()), [format!("nullseal-{ID}.html")], "{name}");
             let file = std::fs::read_to_string(out.path().join(format!("nullseal-{ID}.html"))).unwrap();
             let clip = crate::clip::read(&bytes).unwrap();
-            assert_eq!(file, crate::clip::document(&clip), "{name}");
+            assert_eq!(file, crate::clip::document(&clip).unwrap(), "{name}");
         }
     }
 
@@ -1120,7 +1120,7 @@ mod tests {
         let file = std::fs::read_to_string(out.path().join(format!("nullseal-{id}.html"))).unwrap();
         let plaintext = unhex(sealed["plaintextHex"].as_str().unwrap());
         let body = crate::envelope::open(&plaintext, &id).unwrap().body;
-        assert_eq!(file, crate::clip::document(&crate::clip::read(&body).unwrap()));
+        assert_eq!(file, crate::clip::document(&crate::clip::read(&body).unwrap()).unwrap());
         // The example has three images, the third of no known type: its text stays, the others are embedded.
         let inside = body_of(&file);
         assert_eq!(inside.matches("src=\"data:image/").count(), 2, "{inside}");
@@ -1159,6 +1159,40 @@ mod tests {
         for canary in ["CANARY", "canary.example"] {
             assert!(!shown.contains(canary), "{canary}: {shown}");
         }
+    }
+
+    /// Task 364 review, M1: markup that hides an `img` from the count of the raw text is refused where the
+    /// image would be embedded once too often, and nothing is written.
+    #[tokio::test]
+    async fn a_clip_that_hides_its_images_from_the_raw_count_is_refused_and_nothing_is_written() {
+        let image = crate::clip::tests::mib_png();
+        let fragment = r#"<style><!--</style><img src="image:0">-->"#.repeat(17);
+        let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[&image])).await;
+        let (out, dir) = out_dir();
+        let (result, printed) = get_from(&server, ID, &dir).await;
+        assert_eq!(result.unwrap_err().downcast_ref::<EnvelopeError>(), Some(&EnvelopeError::Damaged));
+        assert!(files_in(out.path()).is_empty());
+        assert!(printed.is_empty());
+    }
+
+    /// Task 364 review, M1: one image named past 16 MiB of bytes is refused as damaged, before anything
+    /// is written or said to be opened.
+    #[tokio::test]
+    // The lock only keeps another test from muting the lines this one says must not be there.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_clip_that_names_an_image_too_often_is_refused_and_nothing_is_written_or_said() {
+        let image = crate::clip::tests::mib_png();
+        let fragment = r#"<img src="image:0">"#.repeat(17);
+        let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[&image])).await;
+        let (out, dir) = out_dir();
+        let _normal = crate::commands::log::hold_normal_mode();
+        let _ = (log_captured(), display_captured());
+        let (result, printed) = get_from(&server, ID, &dir).await;
+        assert_eq!(result.unwrap_err().downcast_ref::<EnvelopeError>(), Some(&EnvelopeError::Damaged));
+        assert!(files_in(out.path()).is_empty());
+        assert!(printed.is_empty());
+        let shown = [log_captured(), display_captured()].concat().join("\n");
+        assert!(!shown.contains("Decrypted successfully") && !shown.contains("Saved"), "{shown}");
     }
 
     // ── The leak canary ──────────────────────────────────────────────────

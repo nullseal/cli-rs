@@ -512,7 +512,7 @@ fn deliver(
                 clip.images.len(),
                 super::format_size(clip.images.iter().map(|image| image.len()).sum()),
             ));
-            page = crate::clip::document(&clip);
+            page = crate::clip::document(&clip)?;
             page_name = format!("nullseal-{share_id}.html");
             (page.as_bytes(), page_name.as_str(), "text/html")
         }

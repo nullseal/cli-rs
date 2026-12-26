@@ -9,7 +9,9 @@ use serde::Deserialize;
 
 use super::clean::{clean, image_number};
 use super::container::{image_type, Clip};
+use super::list::LIST;
 use super::markup::{rewrite_start_tags, StartTag};
+use crate::envelope::EnvelopeError;
 
 /// What a link gets from us; the clip's own `rel` does not pass the cleaner.
 const LINK_REL: &str = "noopener noreferrer";
@@ -40,11 +42,15 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
 });
 
 /// The whole file of `clip`: one page that runs no script, asks for nothing and names no address
-/// outside its links.
-pub fn document(clip: &Clip<'_>) -> String {
+/// outside its links. A clip that would write more bytes of images than the list allows is refused as
+/// damaged: `read` judges that on the raw text, and here it is counted again at every place an image is
+/// embedded, whatever the parser made of the text. Nothing is embedded past the limit.
+pub fn document(clip: &Clip<'_>) -> Result<String, EnvelopeError> {
     let types: Vec<Option<&str>> = clip.images.iter().map(|image| image_type(image)).collect();
     let shown: Vec<bool> = types.iter().map(Option::is_some).collect();
     let cleaned = clean(clip.fragment, &shown);
+    // The bytes of images that may still be embedded; `None` once a place has asked for more.
+    let mut left = Some(LIST.limits.image_bytes_shown);
     let body = rewrite_start_tags(&cleaned, |tag, out| match tag.name {
         "a" => {
             let mut link = StartTag {
@@ -62,10 +68,13 @@ pub fn document(clip: &Clip<'_>) -> String {
                     Some(n) => {
                         if let (Some(Some(kind)), Some(image)) = (types.get(n), clip.images.get(n))
                         {
-                            out.push_str("data:image/");
-                            out.push_str(kind);
-                            out.push_str(";base64,");
-                            B64.encode_string(image, out);
+                            left = left.and_then(|left| left.checked_sub(image.len()));
+                            if left.is_some() {
+                                out.push_str("data:image/");
+                                out.push_str(kind);
+                                out.push_str(";base64,");
+                                B64.encode_string(image, out);
+                            }
                         }
                     }
                     None => out.push_str(value),
@@ -75,5 +84,6 @@ pub fn document(clip: &Clip<'_>) -> String {
         }
         _ => false,
     });
-    [FIXED.head.as_str(), &body, &FIXED.tail].concat()
+    left.ok_or(EnvelopeError::Damaged)?;
+    Ok([FIXED.head.as_str(), &body, &FIXED.tail].concat())
 }
