@@ -177,13 +177,19 @@ impl ApiClient {
     /// `POST /shares/:id/open`: trade the proof for the share. A wrong proof and
     /// a try during a wait are their own errors, each with core's seconds.
     pub async fn open_share(&self, share_id: &str, proof: &str) -> Result<OpenedShare, ApiError> {
+        self.open(share_id, serde_json::json!({ "proof": proof }), false).await
+    }
+
+    /// The `open` once more after core answered [`ApiError::HtmlNotAccepted`], saying this client reads
+    /// an `html` share. `accepts` is sent only then, never on a first `open`: an older core refuses a
+    /// field it does not know (contract html-share §2).
+    pub async fn open_html_share(&self, share_id: &str, proof: &str) -> Result<OpenedShare, ApiError> {
+        self.open(share_id, serde_json::json!({ "proof": proof, "accepts": ["html"] }), true).await
+    }
+
+    async fn open(&self, share_id: &str, body: Value, accepting: bool) -> Result<OpenedShare, ApiError> {
         let url = self.url(&format!("/shares/{}/open", urlencoding::encode(share_id)));
-        let resp = self
-            .client
-            .post(&url)
-            .json(&serde_json::json!({ "proof": proof }))
-            .send()
-            .await?;
+        let resp = self.client.post(&url).json(&body).send().await?;
 
         let status = resp.status();
         match status {
@@ -203,6 +209,16 @@ impl ApiClient {
                         crate::answers::throttle_error(code.as_deref(), header.as_deref(), url)
                     }
                     _ => ApiError::RequestFailed { status: status.as_u16(), url },
+                });
+            }
+            StatusCode::CONFLICT => {
+                let body = crate::api::error_json(resp).await;
+                let named = body["contentType"].as_str().filter(|_| body["code"] == "type_not_accepted");
+                return Err(match named {
+                    Some("html") if !accepting => ApiError::HtmlNotAccepted,
+                    // A type every build knows is never refused this way: any other 409.
+                    None | Some("text" | "password" | "file" | "html") => ApiError::RequestFailed { status: 409, url },
+                    Some(_) => ApiError::NewerVersionNeeded,
                 });
             }
             s if !s.is_success() => return Err(ApiError::RequestFailed { status: s.as_u16(), url }),

@@ -813,6 +813,32 @@ mod tests {
         run(owner, action, content.map(str::to_owned), password.map(str::to_owned), flag, Some(uri.to_owned()), &mut crate::commands::log::result).await
     }
 
+    /// Task 364: a web clip cannot be replaced: every type a replace can name differs from `html`, so the
+    /// refusal is the type mismatch of any share, and only the owner check is sent.
+    #[tokio::test]
+    async fn a_replace_of_a_web_clip_is_refused_as_a_type_mismatch_with_no_put() {
+        for (flag, replacement) in [("txt", "text"), ("pwd", "password"), ("file", "file")] {
+            let (server, uri) = setup().await;
+            mount_verify(&server, "html").await;
+            let file = tempfile::NamedTempFile::with_suffix(".txt").unwrap();
+            std::fs::write(file.path(), b"x").unwrap();
+            let content = if flag == "file" { file.path().to_str().unwrap().to_owned() } else { "new text".to_owned() };
+            let err = run_on(&uri, OWNER, "replace", Some(&content), Some("hunter2"), flag).await.unwrap_err();
+            assert_eq!(err.to_string(), format!("Content type mismatch: share is 'html' but replacement is '{replacement}'. Cannot change type."));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(calls_of(&requests), [("POST".to_owned(), "/shares/manage/verify".to_owned())], "{flag}");
+        }
+    }
+
+    /// Task 364: `--destroy` of a web clip is the destroy of any share.
+    #[tokio::test]
+    async fn a_web_clip_is_destroyed_as_any_share_is() {
+        let (server, uri) = setup().await;
+        mount_verify(&server, "html").await;
+        Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&server).await;
+        run_on(&uri, OWNER, "destroy", None, None, "txt").await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_text_replace_sends_three_requests_and_only_ciphertext_the_proof_and_the_owner_code() {
         let (server, uri) = setup().await;

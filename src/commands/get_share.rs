@@ -69,7 +69,12 @@ pub async fn open(
     let proof = derive_share_proof(&password, proof_metadata).map_err(|e| anyhow!("{e}"))?;
 
     super::log::event("opening the share");
-    let opened = client.open_share(share_id, &proof).await.map_err(call_error)?;
+    let opened = match client.open_share(share_id, &proof).await {
+        // A web clip (contract html-share §2): once more, and only this once, saying it is accepted.
+        Err(ApiError::HtmlNotAccepted) => client.open_html_share(share_id, &proof).await,
+        first => first,
+    }
+    .map_err(call_error)?;
 
     let spinner = super::display::Spinner::start("Decrypting…");
     let decrypted = decrypt_bytes(&opened.encrypted_payload, &opened.encryption_metadata, &password)
@@ -83,6 +88,13 @@ pub async fn open(
     let sealed = envelope::open(&decrypted, share_id)?;
     let clear_file = opened.file_metadata.as_ref().map(|fm| (fm.filename.as_str(), fm.mime_type.as_str()));
     sealed.check_against(&opened.content_type, clear_file)?;
+    // Tasks 364, 374: a web clip is judged here (its container, the form of its fragment, the images
+    // it shows), before any parser sees it and before anything says it was opened; one that is refused
+    // ends as a damaged share does. The count at each embed, later, then refuses nothing: no parser
+    // makes a second `img` of one.
+    if sealed.kind == Kind::Html {
+        crate::clip::read(&sealed.body)?;
+    }
     super::display::status(&format!("Decrypted successfully ({})", super::format_size(sealed.body.len())));
 
     Ok(OpenedContent { content: sealed.body, kind: sealed.kind })
@@ -889,6 +901,309 @@ mod tests {
         let ran = go(&f, ID, Some(PASSWORD), "", Some(out.path().to_str().unwrap().to_owned())).await;
         assert!(ran.result.unwrap_err().downcast_ref::<EnvelopeError>().is_none());
         assert!(snapshot(out.path()).is_empty());
+    }
+
+    // ── Task 364: a web clip (`html` share) ──────────────────────────────
+
+    use crate::clip::tests::{body_of, container, container_of, html_core, html_plaintext, open_bodies, unhex, PNG, VECTORS_JSON};
+
+    fn out_dir() -> (tempfile::TempDir, String) {
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_str().unwrap().to_owned();
+        (out, dir)
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    async fn get_from(server: &MockServer, id: &str, dir: &str) -> (anyhow::Result<()>, Vec<String>) {
+        get_with(server, id, PASSWORD, dir).await
+    }
+
+    async fn get_with(server: &MockServer, id: &str, password: &str, dir: &str) -> (anyhow::Result<()>, Vec<String>) {
+        let mut printed = Vec::new();
+        let result = get::run(
+            id,
+            Some(password.to_owned()),
+            &mut String::new,
+            Some(dir.to_owned()),
+            Some(server.uri()),
+            false,
+            ExtractOpts::default(),
+            &mut |s| printed.push(s.to_owned()),
+        )
+        .await;
+        (result, printed)
+    }
+
+
+    /// An `open` that answers every request with `answer`.
+    async fn core_that_answers_open(answer: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        let mut access = share_access();
+        access["proofMetadata"] = serde_json::to_value(create_share_proof(PASSWORD).proof_metadata).unwrap();
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(access)).mount(&server).await;
+        Mock::given(method("POST")).respond_with(answer).mount(&server).await;
+        server
+    }
+
+    fn not_accepted(content_type: Value) -> ResponseTemplate {
+        ResponseTemplate::new(409).set_body_json(json!({"code": "type_not_accepted", "contentType": content_type}))
+    }
+
+
+    #[tokio::test]
+    async fn a_share_that_is_not_a_clip_is_opened_once_and_never_told_what_the_client_accepts() {
+        for share in [text("text", "x"), text("password", "x"), file_share("a.txt", "text/plain", b"x")] {
+            let (f, proof) = fake_with(ID, &share, share_access(), wrong_proof(5), PASSWORD).await;
+            let (_out, dir) = out_dir();
+            get_from(&f.server, ID, &dir).await.0.unwrap();
+            assert_eq!(open_bodies(&f.server).await, [json!({"proof": proof})]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_409_that_names_a_type_this_build_does_not_know_says_so_and_asks_no_second_time() {
+        for name in ["video", "html5", "HTML", "", "sync", "x\u{1b}[2J"] {
+            let server = core_that_answers_open(not_accepted(json!(name))).await;
+            let (out, dir) = out_dir();
+            let (result, printed) = get_from(&server, ID, &dir).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "This share needs a newer version of NullSeal. It was not used up.",
+                "{name:?}"
+            );
+            assert_eq!(open_bodies(&server).await.len(), 1, "{name:?}: no second request");
+            assert!(printed.is_empty());
+            assert!(files_in(out.path()).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn every_other_409_is_handled_as_it_is_today() {
+        for (label, answer) in [
+            ("no body", ResponseTemplate::new(409)),
+            ("another code", ResponseTemplate::new(409).set_body_json(json!({"code": "share_id_taken", "contentType": "video"}))),
+            ("no type named", ResponseTemplate::new(409).set_body_json(json!({"code": "type_not_accepted"}))),
+            ("a number for the type", not_accepted(json!(7))),
+            ("a type every build knows", not_accepted(json!("text"))),
+            ("a type every build knows", not_accepted(json!("password"))),
+            ("a type every build knows", not_accepted(json!("file"))),
+        ] {
+            let server = core_that_answers_open(answer).await;
+            let (_out, dir) = out_dir();
+            let shown = get_from(&server, ID, &dir).await.0.unwrap_err().to_string();
+            assert!(shown.starts_with(&format!("server returned HTTP 409 for {}", server.uri())), "{label}: {shown}");
+            assert!(shown.contains("Hint: run `nullseal check server`"), "{label}: {shown}");
+            assert_eq!(open_bodies(&server).await.len(), 1, "{label}: no second request");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_409_is_not_answered_with_a_third_request() {
+        let server = core_that_answers_open(not_accepted(json!("html"))).await;
+        let (out, dir) = out_dir();
+        let shown = get_from(&server, ID, &dir).await.0.unwrap_err().to_string();
+        assert!(shown.starts_with("server returned HTTP 409"), "{shown}");
+        assert_eq!(open_bodies(&server).await.len(), 2);
+        assert!(files_in(out.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_on_an_html_share_is_answered_as_on_any_share() {
+        let server = html_core(ID, "another password", &container(b"<p>x</p>", &[])).await;
+        let (_out, dir) = out_dir();
+        assert_eq!(get_from(&server, ID, &dir).await.0.unwrap_err().to_string(), "Wrong password. Try again in 5 seconds.");
+        assert_eq!(open_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    // The lock only keeps another test from muting the lines this one says must not be there.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_broken_vector_is_refused_as_damaged_and_nothing_is_written_or_said() {
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        for case in vectors["broken"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let server = html_core(ID, PASSWORD, &container_of(case)).await;
+            let (out, dir) = out_dir();
+            let _normal = crate::commands::log::hold_normal_mode();
+            let _ = (log_captured(), display_captured());
+            let (result, printed) = get_from(&server, ID, &dir).await;
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<EnvelopeError>(),
+                Some(&EnvelopeError::Damaged),
+                "{name}"
+            );
+            assert!(files_in(out.path()).is_empty(), "{name}: written");
+            assert!(printed.is_empty(), "{name}");
+            let shown = [log_captured(), display_captured()].concat().join("\n");
+            assert!(!shown.contains("Decrypted successfully") && !shown.contains("Saved"), "{name}: {shown}");
+        }
+    }
+
+    /// A clip whose sealed header says `html` but whose clear type is another is refused as changed.
+    #[tokio::test]
+    async fn a_clip_the_server_reports_as_another_type_is_refused_as_changed() {
+        let share = sealed_as(text("text", "x"), html_plaintext(ID, &container(b"<p>x</p>", &[])));
+        refused_with(&share, EnvelopeError::Changed, "html reported as text").await;
+    }
+
+    #[tokio::test]
+    async fn an_html_share_is_opened_with_accepts_only_after_core_s_409_in_exactly_two_opens() {
+        let server = html_core(ID, PASSWORD, &container(b"<p>hello</p>", &[])).await;
+        let (out, dir) = out_dir();
+        get_from(&server, ID, &dir).await.0.unwrap();
+        let proof = derive_share_proof_of(&server).await;
+        assert_eq!(open_bodies(&server).await, [json!({"proof": proof}), json!({"proof": proof, "accepts": ["html"]})]);
+        assert_eq!(files_in(out.path()), [format!("nullseal-{ID}.html")]);
+        assert_eq!(body_of(&std::fs::read_to_string(out.path().join(format!("nullseal-{ID}.html"))).unwrap()), "<p>hello</p>");
+    }
+
+    /// The proof the fake expects, taken from the first `open`.
+    async fn derive_share_proof_of(server: &MockServer) -> String {
+        open_bodies(server).await[0]["proof"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn every_valid_vector_is_saved_as_one_file_with_its_images_embedded() {
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        for case in vectors["valid"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let bytes = container_of(case);
+            let server = html_core(ID, PASSWORD, &bytes).await;
+            let (out, dir) = out_dir();
+            get_from(&server, ID, &dir).await.0.expect(name);
+            assert_eq!(files_in(out.path()), [format!("nullseal-{ID}.html")], "{name}");
+            let file = std::fs::read_to_string(out.path().join(format!("nullseal-{ID}.html"))).unwrap();
+            let clip = crate::clip::read(&bytes).unwrap();
+            assert_eq!(file, crate::clip::document(&clip).unwrap(), "{name}");
+        }
+    }
+
+    /// The leader's sealed example, from its ciphertext to the saved file.
+    #[tokio::test]
+    async fn the_sealed_example_goes_from_its_ciphertext_to_the_saved_file() {
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let sealed = &vectors["sealed"];
+        let text_of = |key: &str| sealed[key].as_str().unwrap().to_owned();
+        let (id, password) = (text_of("shareId"), text_of("password"));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/shares/{id}/access")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "shareId": id, "expiresAt": null, "oneTimeRead": true,
+                "proofMetadata": {"salt": sealed["proofSaltB64"], "iterations": sealed["iterations"], "kdf": "PBKDF2"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/shares/{id}/open")))
+            .and(body_partial_json(json!({"proof": sealed["proof"], "accepts": ["html"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "encryptedPayload": sealed["encryptedPayloadB64"],
+                "encryptionMetadata": {"algorithm": "AES-GCM", "kdf": "PBKDF2", "iterations": sealed["iterations"], "salt": sealed["saltB64"], "iv": sealed["ivB64"]},
+                "contentType": "html", "oneTimeRead": true,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/shares/{id}/open")))
+            .and(body_partial_json(json!({"proof": sealed["proof"]})))
+            .respond_with(not_accepted(json!("html")))
+            .mount(&server)
+            .await;
+        let (out, dir) = out_dir();
+        let (result, printed) = get_with(&server, &id, &password, &dir).await;
+        result.unwrap();
+        assert!(printed.is_empty());
+        let file = std::fs::read_to_string(out.path().join(format!("nullseal-{id}.html"))).unwrap();
+        let plaintext = unhex(sealed["plaintextHex"].as_str().unwrap());
+        let body = crate::envelope::open(&plaintext, &id).unwrap().body;
+        assert_eq!(file, crate::clip::document(&crate::clip::read(&body).unwrap()).unwrap());
+        // The example has three images, the third of no known type: its text stays, the others are embedded.
+        let inside = body_of(&file);
+        assert_eq!(inside.matches("src=\"data:image/").count(), 2, "{inside}");
+        assert!(inside.contains("not an image") && !inside.contains("onclick") && !inside.contains("x()"), "{inside}");
+        let cleaned = sealed["expect"]["cleaned"].as_str().unwrap();
+        let fragment = crate::clip::read(&body).unwrap().fragment.to_owned();
+        assert_eq!(crate::clip::tests::tokens(&crate::clip::clean(&fragment, &[true, true, false])), crate::clip::tests::tokens(cleaned));
+    }
+
+    #[tokio::test]
+    async fn the_name_never_comes_from_the_clip_a_taken_name_is_numbered_and_nothing_is_overwritten() {
+        let body = container(b"<h1>../../evil.sh</h1><h2>x.exe</h2><a title=\"nullseal\">c</a>", &[PNG]);
+        let server = html_core(ID, PASSWORD, &body).await;
+        let (out, dir) = out_dir();
+        std::fs::write(out.path().join(format!("nullseal-{ID}.html")), b"mine").unwrap();
+        get_from(&server, ID, &dir).await.0.unwrap();
+        get_from(&server, ID, &dir).await.0.unwrap();
+        assert_eq!(
+            files_in(out.path()),
+            [format!("nullseal-{ID} (1).html"), format!("nullseal-{ID} (2).html"), format!("nullseal-{ID}.html")]
+        );
+        assert_eq!(std::fs::read(out.path().join(format!("nullseal-{ID}.html"))).unwrap(), b"mine");
+    }
+
+    /// `--verbose` gives the sizes and the number of images, never a title, an address or text.
+    #[tokio::test]
+    async fn the_verbose_lines_of_a_clip_give_sizes_and_the_number_of_images_and_nothing_of_it() {
+        let fragment = r#"<h1>CANARY-title</h1><p><a href="https://canary.example.test/x" title="CANARY-hover">CANARY-link</a><img src="image:0" alt="CANARY-alt"></p>"#;
+        let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[PNG, PNG])).await;
+        let (_out, dir) = out_dir();
+        let _ = (log_captured(), display_captured());
+        let (result, printed) = get_from(&server, ID, &dir).await;
+        result.unwrap();
+        let shown = [log_captured(), display_captured(), printed].concat().join("\n");
+        assert!(shown.contains(&format!("web clip: {} B of HTML, 2 image(s) of {} B", fragment.len(), 2 * PNG.len())), "{shown}");
+        for canary in ["CANARY", "canary.example"] {
+            assert!(!shown.contains(canary), "{canary}: {shown}");
+        }
+    }
+
+    /// Task 364 review, M1: markup that hides an `img` from the count of the raw text is refused where the
+    /// image would be embedded once too often, and nothing is written.
+    #[tokio::test]
+    // The lock only keeps another test from muting the lines this one says must not be there.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_clip_that_hides_its_images_from_the_raw_count_is_refused_and_nothing_is_written() {
+        let image = crate::clip::tests::mib_png();
+        let fragment = r#"<style><!--</style><img src="image:0">-->"#.repeat(17);
+        let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[&image])).await;
+        let (out, dir) = out_dir();
+        let _normal = crate::commands::log::hold_normal_mode();
+        let _ = (log_captured(), display_captured());
+        let (result, printed) = get_from(&server, ID, &dir).await;
+        assert_eq!(result.unwrap_err().downcast_ref::<EnvelopeError>(), Some(&EnvelopeError::Damaged));
+        assert!(files_in(out.path()).is_empty());
+        assert!(printed.is_empty());
+        let shown = [log_captured(), display_captured()].concat().join("\n");
+        assert!(
+            !shown.contains("Decrypted successfully") && !shown.contains("Saved"),
+            "{shown}"
+        );
+    }
+
+    /// Task 364 review, M1: one image named past 16 MiB of bytes is refused as damaged, before anything
+    /// is written or said to be opened.
+    #[tokio::test]
+    // The lock only keeps another test from muting the lines this one says must not be there.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_clip_that_names_an_image_too_often_is_refused_and_nothing_is_written_or_said() {
+        let image = crate::clip::tests::mib_png();
+        let fragment = r#"<img src="image:0">"#.repeat(17);
+        let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[&image])).await;
+        let (out, dir) = out_dir();
+        let _normal = crate::commands::log::hold_normal_mode();
+        let _ = (log_captured(), display_captured());
+        let (result, printed) = get_from(&server, ID, &dir).await;
+        assert_eq!(result.unwrap_err().downcast_ref::<EnvelopeError>(), Some(&EnvelopeError::Damaged));
+        assert!(files_in(out.path()).is_empty());
+        assert!(printed.is_empty());
+        let shown = [log_captured(), display_captured()].concat().join("\n");
+        assert!(!shown.contains("Decrypted successfully") && !shown.contains("Saved"), "{shown}");
     }
 
     // ── The leak canary ──────────────────────────────────────────────────

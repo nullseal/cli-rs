@@ -481,11 +481,11 @@ async fn run_server(
         resolve_password(given_password.as_deref(), ask)
     })
     .await?;
-    deliver(&opened.content, &opened.kind, output_dir, extract_opts, log)
+    deliver(&opened.content, &opened.kind, share_id, output_dir, extract_opts, log)
 }
 
-/// What a decrypted share becomes: a saved file (a folder archive is extracted),
-/// or text printed through `log`.
+/// What a decrypted share becomes: a saved file (a folder archive is extracted; a web clip is one
+/// cleaned `.html` file), or text printed through `log`.
 ///
 /// Task 165: `kind` is what the sender sealed, never what the server reported, so
 /// the name rules, the folder decision, the extraction and `--replace-delete` run
@@ -493,18 +493,35 @@ async fn run_server(
 fn deliver(
     decrypted: &[u8],
     kind: &crate::envelope::Kind,
+    share_id: &str,
     output_dir: Option<&str>,
     extract_opts: ExtractOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    if let crate::envelope::Kind::File { filename, mime_type } = kind {
-        let dir = output_dir.unwrap_or(".");
-        save_received_file(decrypted, filename, mime_type, dir, extract_opts)?;
-        return Ok(());
-    }
-
-    log(std::str::from_utf8(decrypted).unwrap_or("(binary data)"));
-    Ok(())
+    use crate::envelope::Kind;
+    let (page, page_name);
+    let (bytes, filename, mime_type) = match kind {
+        Kind::File { filename, mime_type } => (decrypted, filename.as_str(), mime_type.as_str()),
+        // Task 364: the name is made from the share ID, never from the clip.
+        Kind::Html => {
+            let clip = crate::clip::read(decrypted)?;
+            // Sizes and a count only: nothing of the clip is ever printed.
+            super::log::event(&format!(
+                "web clip: {} of HTML, {} image(s) of {}",
+                super::format_size(clip.fragment.len()),
+                clip.images.len(),
+                super::format_size(clip.images.iter().map(|image| image.len()).sum()),
+            ));
+            page = crate::clip::document(&clip)?;
+            page_name = format!("nullseal-{share_id}.html");
+            (page.as_bytes(), page_name.as_str(), "text/html")
+        }
+        Kind::Text | Kind::Password => {
+            log(std::str::from_utf8(decrypted).unwrap_or("(binary data)"));
+            return Ok(());
+        }
+    };
+    save_received_file(bytes, filename, mime_type, output_dir.unwrap_or("."), extract_opts)
 }
 
 // ── P2P mode ──────────────────────────────────────────────────────────────────
@@ -3697,6 +3714,27 @@ mod tests {
                 assert!(connected.is_err(), "{link:?}: something connected");
             }
         }
+    }
+
+    /// Task 364: a web clip is a saved file, so `--clipboard` saves it and copies nothing, and nothing of
+    /// it reaches `out`, the log or the clipboard.
+    #[tokio::test]
+    async fn get_clipboard_on_a_web_clip_saves_the_file_and_copies_nothing() {
+        let body = crate::clip::tests::container(b"<a title=\"CLIP-CANARY\">CLIP-CANARY</a><img alt=\"CLIP-CANARY\">", &[]);
+        let server = crate::clip::tests::html_core("k7m29xqp4tna", "mypassword", &body).await;
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_str().unwrap().to_owned();
+        let core = server.uri();
+        let mut clipboard = fake::Fake::new();
+        let ran = copying(&mut clipboard, async |print: &mut dyn FnMut(&str)| {
+            super::run("s/k7m29xqp4tna", Some("mypassword".to_owned()), &mut String::new, Some(dir), Some(core), false, ExtractOpts::default(), print).await
+        })
+        .await;
+        assert_untouched(&ran, &clipboard);
+        assert!(ran.shown.ends_with(NOTHING_COPIED), "{}", ran.shown);
+        assert!(ran.printed.is_empty(), "{:?}", ran.printed);
+        assert!(!ran.shown.contains("CANARY"), "{}", ran.shown);
+        assert!(std::fs::read_to_string(out.path().join("nullseal-k7m29xqp4tna.html")).unwrap().contains("CLIP-CANARY"));
     }
 
     /// Every kind of character a copy could change, and a canary no line may hold.

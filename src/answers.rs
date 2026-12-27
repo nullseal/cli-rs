@@ -35,6 +35,9 @@ pub const OWNER_CODE_REFUSED: &str = "Invalid owner code. Check the code printed
 pub const NO_SESSION: &str =
     "No session with this code. Check the code — it may have expired or been closed.";
 
+/// `open` named a share type this build does not know (contract html-share §2). Core consumed nothing.
+pub const NEWER_VERSION_NEEDED: &str = "This share needs a newer version of NullSeal. It was not used up.";
+
 /// Core refused a join from this connection or address after too many failures.
 pub const RATE_LIMITED: &str =
     "Too many failed attempts from this network. Try again in a few minutes.";
