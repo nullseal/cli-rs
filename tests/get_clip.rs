@@ -55,7 +55,9 @@ fn container(fragment: &str, images: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-png-";
+/// A PNG of one pixel: its header whole, so that it has a size.
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\x3a\x7e\x9b\x55";
 
 /// Words that are in the clip and may be in no output; some carry the control characters that
 /// drive a terminal.
@@ -68,8 +70,8 @@ const CANARIES: [&str; 5] = [
 ];
 
 fn clip_fragment() -> String {
-    "<h1>CANARY-heading</h1><p title=\"CANARY-hover\u{1b}]0;x\u{7}\"><a href=\"https://canary.example.test/p\">CANARY-heading\u{1b}[31m\u{9b}2J\u{202e}</a>\
-     <img src=\"image:0\" alt=\"CANARY-alt\u{1b}[2J\u{85}\"><img src=\"//canary.example.test/x\" alt=\"CANARY-gone\u{1b}c\r\"></p>"
+    "<h1>CANARY-heading</h1><p><a href=\"https://canary.example.test/p\" title=\"CANARY-hover\u{1b}]0;x\u{7}\">CANARY-heading\u{1b}[31m\u{9b}2J\u{202e}</a>\
+     <img src=\"image:0\" alt=\"CANARY-alt\u{1b}[2J\u{85}\"><img src=\"image:1\" alt=\"CANARY-gone\u{1b}c\r\"></p>"
         .to_owned()
 }
 
@@ -172,7 +174,8 @@ fn text(bytes: &[u8]) -> String {
 async fn get_of_a_clip_prints_nothing_of_it_in_every_output_mode() {
     let fragment = clip_fragment();
     for mode in [&[][..], &["--pipe"][..], &["--verbose"][..]] {
-        let server = core("html", "", &container(&fragment, &[PNG]), None).await;
+        // The second image is of no known type: its `alt` text takes its place.
+        let server = core("html", "", &container(&fragment, &[PNG, b"<svg>"]), None).await;
         let out_dir = tempfile::tempdir().unwrap();
         let mut args = vec![
             "get",
@@ -201,7 +204,7 @@ async fn get_of_a_clip_prints_nothing_of_it_in_every_output_mode() {
         match mode.first() {
             Some(&"--pipe") => assert!(err.is_empty(), "nothing at all: {err}"),
             Some(&"--verbose") => assert!(
-                err.contains("web clip:") && err.contains("1 image(s)"),
+                err.contains("web clip:") && err.contains("2 image(s)"),
                 "{err}"
             ),
             _ => assert!(

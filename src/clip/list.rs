@@ -1,7 +1,7 @@
 //! The allow list (contract sections 3 to 5), read from the embedded copy of the leader's
 //! `allow-list.json`. The lists, the numbers and the pattern are written there and nowhere here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -17,6 +17,25 @@ pub(super) struct AllowList {
     pub rules: Rules,
     pub image_types: Vec<ImageType>,
     pub limits: Limits,
+    pub fragment_form: Form,
+}
+
+/// The numbers and the lists of the form a cleaner writes (contract section 3).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Form {
+    pub max_open_elements: u64,
+    pub max_copied_link_characters: u64,
+    pub max_reopened_work: u64,
+    pub max_span_cells: u64,
+    pub max_inline_work: u64,
+    /// What a browser draws again on every line it stands around.
+    pub inline_elements: HashSet<String>,
+    /// What a parser opens again when it was left open.
+    pub formatting_elements: HashSet<String>,
+    pub void_elements: HashSet<String>,
+    /// A part of a table, and the elements it may stand directly in.
+    pub table_parts: HashMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]

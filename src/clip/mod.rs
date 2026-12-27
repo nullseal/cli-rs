@@ -5,16 +5,18 @@
 mod clean;
 mod container;
 mod document;
+mod form;
 mod list;
 mod markup;
-mod shown;
 
 #[cfg(test)]
 pub use clean::clean;
 pub use container::read;
 #[cfg(test)]
-pub use container::{image_type, Clip};
+pub use container::{image_type, judge, shown_types, Clip, Refusal};
 pub use document::document;
 
+#[cfg(test)]
+mod form_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -3720,7 +3720,7 @@ mod tests {
     /// it reaches `out`, the log or the clipboard.
     #[tokio::test]
     async fn get_clipboard_on_a_web_clip_saves_the_file_and_copies_nothing() {
-        let body = crate::clip::tests::container(b"<p title=\"CLIP-CANARY\">CLIP-CANARY</p><img alt=\"CLIP-CANARY\">", &[]);
+        let body = crate::clip::tests::container(b"<a title=\"CLIP-CANARY\">CLIP-CANARY</a><img alt=\"CLIP-CANARY\">", &[]);
         let server = crate::clip::tests::html_core("k7m29xqp4tna", "mypassword", &body).await;
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().to_str().unwrap().to_owned();

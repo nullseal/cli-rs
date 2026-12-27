@@ -74,7 +74,7 @@ pub(super) fn image_number(value: &str) -> Option<usize> {
 }
 
 /// A decimal number as the list has it: ASCII digits only, no leading zero.
-fn number(digits: &str) -> Option<u64> {
+pub(super) fn number(digits: &str) -> Option<u64> {
     let plain = !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
         && (digits == "0" || !digits.starts_with('0'));

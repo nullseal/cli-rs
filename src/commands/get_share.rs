@@ -1132,7 +1132,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_name_never_comes_from_the_clip_a_taken_name_is_numbered_and_nothing_is_overwritten() {
-        let body = container(b"<h1>../../evil.sh</h1><title>x.exe</title><p title=\"nullseal\">c</p>", &[PNG]);
+        let body = container(b"<h1>../../evil.sh</h1><h2>x.exe</h2><a title=\"nullseal\">c</a>", &[PNG]);
         let server = html_core(ID, PASSWORD, &body).await;
         let (out, dir) = out_dir();
         std::fs::write(out.path().join(format!("nullseal-{ID}.html")), b"mine").unwrap();
@@ -1148,7 +1148,7 @@ mod tests {
     /// `--verbose` gives the sizes and the number of images, never a title, an address or text.
     #[tokio::test]
     async fn the_verbose_lines_of_a_clip_give_sizes_and_the_number_of_images_and_nothing_of_it() {
-        let fragment = r#"<h1>CANARY-title</h1><p title="CANARY-hover"><a href="https://canary.example.test/x">CANARY-link</a><img src="image:0" alt="CANARY-alt"></p>"#;
+        let fragment = r#"<h1>CANARY-title</h1><p><a href="https://canary.example.test/x" title="CANARY-hover">CANARY-link</a><img src="image:0" alt="CANARY-alt"></p>"#;
         let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[PNG, PNG])).await;
         let (_out, dir) = out_dir();
         let _ = (log_captured(), display_captured());
@@ -1164,15 +1164,21 @@ mod tests {
     /// Task 364 review, M1: markup that hides an `img` from the count of the raw text is refused where the
     /// image would be embedded once too often, and nothing is written.
     #[tokio::test]
+    // The lock only keeps another test from muting the lines this one says must not be there.
+    #[allow(clippy::await_holding_lock)]
     async fn a_clip_that_hides_its_images_from_the_raw_count_is_refused_and_nothing_is_written() {
         let image = crate::clip::tests::mib_png();
         let fragment = r#"<style><!--</style><img src="image:0">-->"#.repeat(17);
         let server = html_core(ID, PASSWORD, &container(fragment.as_bytes(), &[&image])).await;
         let (out, dir) = out_dir();
+        let _normal = crate::commands::log::hold_normal_mode();
+        let _ = (log_captured(), display_captured());
         let (result, printed) = get_from(&server, ID, &dir).await;
         assert_eq!(result.unwrap_err().downcast_ref::<EnvelopeError>(), Some(&EnvelopeError::Damaged));
         assert!(files_in(out.path()).is_empty());
         assert!(printed.is_empty());
+        let shown = [log_captured(), display_captured()].concat().join("\n");
+        assert!(!shown.contains("Decrypted successfully") && !shown.contains("Saved"), "{shown}");
     }
 
     /// Task 364 review, M1: one image named past 16 MiB of bytes is refused as damaged, before anything
