@@ -437,6 +437,12 @@ async fn a_long_title_copied_into_every_paragraph_is_refused_with_under_32_mb() 
         "row 220: {:?} after open, peak {} KiB",
         cost.after_open, cost.peak_kib
     );
-    // 32 MB. The peak is read on Linux only.
-    assert!(cost.peak_kib < 32_000_000 / 1024, "{} KiB", cost.peak_kib);
+    // 32 MB, of the release binary, which the gates run too; the unoptimised one of a debug test run
+    // takes twice as much for itself. The peak is read on Linux only.
+    let most = if cfg!(debug_assertions) {
+        64 * 1024
+    } else {
+        32_000_000 / 1024
+    };
+    assert!(cost.peak_kib < most, "{} KiB", cost.peak_kib);
 }
