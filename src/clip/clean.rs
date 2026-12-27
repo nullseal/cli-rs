@@ -10,6 +10,51 @@ use super::markup::{escape_text, rewrite_start_tags, unescape};
 /// The fragment with nothing in it that the allow list does not let through. `shown[n]` says whether
 /// image `n` of the clip may be shown (it exists and is of a known type); no other `image:n` is kept.
 pub fn clean(fragment: &str, shown: &[bool]) -> String {
+    let written = cleaner(shown).clean(&with_breaks(fragment)).to_string();
+    text_for_refused_elements(&written.replace(BREAK, ""))
+}
+
+/// A `<` the clip did not write, beside a noncharacter: `html5ever` looks from every `&` and every
+/// U+0080 to U+00BF for the next `<` or `>` through all the text left (13 s for a megabyte of them).
+const BREAK: &str = "&lt;\u{fdd0}";
+
+/// `fragment` with a [`BREAK`] before each `&` and byte 0xC2 of its texts and values, which `clean`
+/// takes out of what is written. Before each, not every so often: a parser joins texts from places far
+/// apart, and a `"` stops the writer in a value only.
+fn with_breaks(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let (mut copied, mut tag, mut value, mut address) = (0, false, false, false);
+    for (at, byte) in fragment.bytes().enumerate() {
+        match byte {
+            b'<' if !value => tag = true,
+            b'>' if !value => tag = false,
+            b'"' if tag => {
+                value = !value;
+                let before = &fragment[..at];
+                address = value && (before.ends_with(" href=") || before.ends_with(" src="));
+            }
+            // None in an address, which is judged whole, and none first in a `pre`, where a parser
+            // drops a line feed that a reference writes.
+            b'&' | 0xc2 if (value && !address) || (!tag && !fragment[..at].ends_with("<pre>")) => {
+                out.push_str(&fragment[copied..at]);
+                out.push_str(BREAK);
+                copied = at;
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&fragment[copied..]);
+    out
+}
+
+/// What `clean` gives with the writer left to itself, for the test that compares the two.
+#[cfg(test)]
+pub(super) fn written_alone(fragment: &str, shown: &[bool]) -> String {
+    text_for_refused_elements(&cleaner(shown).clean(fragment).to_string())
+}
+
+/// `ammonia`, with nothing in it that the allow list does not let through.
+fn cleaner(shown: &[bool]) -> ammonia::Builder<'static> {
     let elements = &LIST.elements;
     let attributes: HashMap<&str, HashSet<&str>> = LIST
         .attributes
@@ -50,7 +95,7 @@ pub fn clean(fragment: &str, shown: &[bool]) -> String {
                 allowed(*rule, value, &shown).then(|| Cow::Owned(value.to_owned()))
             },
         );
-    text_for_refused_elements(&cleaner.clean(fragment).to_string())
+    cleaner
 }
 
 /// The value rules of contract section 4, on the value as parsed, before any trimming.

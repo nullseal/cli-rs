@@ -744,6 +744,200 @@ fn a_tag_ends_at_the_first_gt_outside_quotes() {
     assert_eq!(rewritten, "a > b <c>x");
 }
 
+// ── The writer's time (review 374, finding 2) ────────────────────────────────
+
+/// The writer of `html5ever` looks from every `&` and every character from U+0080 to U+00BF for the
+/// next `<` or `>` through all the text left, so a megabyte of them took 13 s. Each text comes out
+/// whole, and in a time that grows with its length.
+#[test]
+fn a_text_of_nothing_but_what_the_writer_escapes_comes_out_whole_and_quickly() {
+    // Unoptimised, the old writer takes 35 to 70 s over 200 KB; this bound leaves a slow machine room.
+    let (size, bound) = if cfg!(debug_assertions) {
+        (200_000, 10)
+    } else {
+        (1_000_000, 2)
+    };
+    let mut cases = Vec::new();
+    for (part, written) in [
+        ("&", "&amp;"),
+        ("&a", "&amp;a"),
+        ("\u{a0}", "&nbsp;"),
+        ("\u{b7}", "\u{b7}"),
+    ] {
+        let times = size / part.len();
+        let (text, out) = (part.repeat(times), written.repeat(times));
+        cases.push((format!("<p>{text}</p>"), format!("<p>{out}</p>")));
+        cases.push((
+            format!(r#"<a title="{text}">x</a>"#),
+            format!(r#"<a title="{out}">x</a>"#),
+        ));
+    }
+    // A `"` in a text does not stop the writer.
+    let part = "&".repeat(4_000) + "\"";
+    let times = size / part.len();
+    cases.push((
+        format!("<p>{}</p>", part.repeat(times)),
+        format!("<p>{}</p>", ("&amp;".repeat(4_000) + "\"").repeat(times)),
+    ));
+    // A parser joins texts from places far apart: each `li` closes the one before, so every end tag
+    // but one is ignored and the texts between them are one.
+    let (items, each) = (500, (size / 500).min(4_000));
+    let ampersands = "&".repeat(each);
+    cases.push((
+        format!(
+            "<ul>{}{}</ul>",
+            "<li>".repeat(items),
+            format!("{ampersands}</li>").repeat(items)
+        ),
+        format!(
+            "<ul>{}<li>{}</li>{}</ul>",
+            "<li></li>".repeat(items - 1),
+            "&amp;".repeat(each),
+            "&amp;".repeat(each * (items - 1))
+        ),
+    ));
+    for (fragment, want) in cases {
+        let started = std::time::Instant::now();
+        let cleaned = clean(&fragment, &[]);
+        let took = started.elapsed();
+        let name: String = fragment.chars().take(24).collect();
+        assert!(
+            took < std::time::Duration::from_secs(bound),
+            "{name:?}: {took:?}"
+        );
+        assert!(
+            cleaned == want,
+            "{name:?}: {} bytes, not {}",
+            cleaned.len(),
+            want.len()
+        );
+    }
+}
+
+/// What the writer alone would save, with nothing put in for its time.
+fn written_as_the_writer_alone_does(fragment: &str, shown: &[bool]) -> String {
+    super::clean::written_alone(fragment, shown)
+}
+
+/// The vectors (a recipe's runs cut to 200), the given outputs, the harmless fragments and seeded
+/// fragments thick with references, `pre` and nesting the parser rearranges: the same file, byte for
+/// byte, as the writer alone writes.
+#[test]
+fn what_is_saved_is_byte_for_byte_what_the_writer_alone_writes() {
+    let mut fragments: Vec<String> = Vec::new();
+    let vectors = json(VECTORS_JSON);
+    for case in vectors["valid"].as_array().unwrap() {
+        match case["recipe"].get("fragment") {
+            None => fragments.push(read(&container_of(case)).unwrap().fragment.to_owned()),
+            Some(part) => {
+                let mut fragment = part["head"].as_str().unwrap().to_owned();
+                for run in [Some(part), part.get("then")].into_iter().flatten() {
+                    let times = run["count"].as_u64().unwrap().min(200) as usize;
+                    fragment += &run["fill"].as_str().unwrap().repeat(times);
+                    fragment += run["tail"].as_str().unwrap();
+                }
+                fragments.push(fragment);
+            }
+        }
+    }
+    let file = json(FRAGMENTS_JSON);
+    for case in file["fragments"].as_array().unwrap() {
+        fragments.extend(case["output"].as_str().map(str::to_owned));
+        if case["kind"] == "harmless" {
+            fragments.push(case["input"].as_str().unwrap().to_owned());
+        }
+    }
+    // A line feed that a reference writes first in a `pre` is dropped, also after other references.
+    for first in ["&#10;", "&#xa;", "&NewLine;", "&amp;", "&", "\u{a0}", "\n"] {
+        fragments.push(format!("<pre>{first}&#10;x&amp;</pre>"));
+        fragments.push(format!("<pre><code>{first}x</code></pre>"));
+    }
+    // A `>` or a `<` inside a value ends and begins no tag.
+    for in_value in [">", "<"] {
+        fragments.push(format!(
+            r#"<a title="{in_value}"></a><pre>&#10;x</pre><a title="{in_value}" href="https://e.test/?&">y</a>"#
+        ));
+    }
+    let bits = [
+        "&", "&amp;", "&lt;", "&gt;", "&quot;", "&nbsp;", "&#10;", "&#13;", "&#60;", "&#38;",
+        "&amp", "&ampx", "&amp=", "&#", "&#x", "&notin", "&copy=", ";", "#", "=", "a", " ", "\n",
+        "\r", ">", "\u{a0}", "\u{b7}", "\u{85}", "é",
+    ];
+    let names = ["p", "pre", "li", "a", "b", "h1", "h2", "code", "blockquote"];
+    let mut next = 374u64;
+    let mut below = |bound: usize| {
+        next = next.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (next >> 33) as usize % bound
+    };
+    for _ in 0..2_000 {
+        let mut fragment = String::new();
+        let mut open = Vec::new();
+        for _ in 0..2 + below(30) {
+            match below(6) {
+                0 => {
+                    let name = names[below(names.len())];
+                    fragment += &format!("<{name}>");
+                    open.push(name);
+                }
+                1 => fragment += &open.pop().map_or(String::new(), |n| format!("</{n}>")),
+                2 => {
+                    let value = format!("{}{}", bits[below(bits.len())], bits[below(bits.len())]);
+                    fragment +=
+                        &format!(r#"<a title="{value}" href="https://e.test/{value}"></a>"#);
+                    fragment += &format!(r#"<img alt="{value}" src="image:0">"#);
+                }
+                _ => fragment += bits[below(bits.len())],
+            }
+        }
+        while let Some(name) = open.pop() {
+            fragment += &format!("</{name}>");
+        }
+        fragments.push(fragment);
+    }
+    for fragment in &fragments {
+        for shown in [[true], [false]] {
+            assert_eq!(
+                clean(fragment, &shown),
+                written_as_the_writer_alone_does(fragment, &shown),
+                "{:?}",
+                fragment.chars().take(200).collect::<String>()
+            );
+        }
+    }
+}
+
+/// An address is judged as the clip writes it, whole: nothing is put into it, so one at the limit of
+/// its length is kept and one past it is not.
+#[test]
+fn an_address_with_ampersands_is_judged_and_written_as_before() {
+    let most = json(ALLOW_LIST_JSON)["rules"]["webUrl"]["maxLength"]
+        .as_u64()
+        .unwrap() as usize;
+    let start = "https://example.test/?";
+    for part in ["&", "\u{b7}"] {
+        let address = start.to_owned() + &part.repeat(most - start.len());
+        let out = address.replace('&', "&amp;");
+        assert_eq!(
+            clean(&format!(r#"<a href="{address}">x</a>"#), &[]),
+            format!(r#"<a href="{out}">x</a>"#)
+        );
+        assert_eq!(
+            clean(&format!(r#"<a href="{address}{part}">x</a>"#), &[]),
+            "<a>x</a>"
+        );
+    }
+}
+
+/// The one difference: a clip that itself writes a less-than sign and U+FDD0, a noncharacter, side by
+/// side loses the two.
+#[test]
+fn a_less_than_sign_beside_the_noncharacter_u_fdd0_is_lost() {
+    assert_eq!(
+        clean("<p>a&lt;\u{fdd0}b \u{fdd0}</p>", &[]),
+        "<p>ab \u{fdd0}</p>"
+    );
+}
+
 // ── The saved file (contract section 6) ──────────────────────────────────────
 
 /// The head and the tail as the data file gives them, the two placeholders filled.
