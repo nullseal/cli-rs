@@ -109,6 +109,11 @@ fn the_copies_of_the_data_files_have_the_hashes_of_their_readme() {
             VECTORS_JSON,
             "8f9d9f444283102695736cac80ce1314c100336e3a0bf0c6f4810ec217261f32",
         ),
+        (
+            "clip-document.json",
+            DOCUMENT_JSON,
+            "3ca2a9cf10dbd679ac0c12668a8a3515fbd68495f4df94ffa145c417d6342f21",
+        ),
     ] {
         assert_eq!(crate::crypto::sha256_bytes(copy.as_bytes()), hash, "{name}");
     }
