@@ -208,7 +208,17 @@ fn around(parent: &str, inside: &str) -> String {
 fn every_part_of_a_table_stands_in_its_places_alone() {
     let places = list()["fragmentForm"]["tableParts"].clone();
     let parents = [
-        "", "p", "blockquote", "table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th",
+        "",
+        "p",
+        "blockquote",
+        "table",
+        "caption",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "td",
+        "th",
     ];
     for (part, allowed) in places.as_object().unwrap() {
         let allowed: Vec<&str> = allowed
@@ -235,7 +245,15 @@ fn nothing_but_white_space_stands_directly_in_what_holds_the_parts() {
         for text in ["x", ">", "\u{a0}", "\u{b}", "&nbsp;", " x ", "\u{3000}"] {
             not_in_form(&around(parent, text));
         }
-        for element in ["<p></p>", "<br>", "<hr>", "<img>", "<b></b>", "<table></table>", "<a></a>"] {
+        for element in [
+            "<p></p>",
+            "<br>",
+            "<hr>",
+            "<img>",
+            "<b></b>",
+            "<table></table>",
+            "<a></a>",
+        ] {
             not_in_form(&around(parent, element));
         }
     }
@@ -265,7 +283,11 @@ fn the_characters_of_open_links_are_summed_at_every_start_tag() {
     for letter in ['a', 'é', '😀'] {
         let at = format!("{}{}</a>", link(size, letter), "<br>".repeat(tags));
         taken(&at);
-        not_in_form(&format!("{}{}</a>", link(size, letter), "<br>".repeat(tags + 1)));
+        not_in_form(&format!(
+            "{}{}</a>",
+            link(size, letter),
+            "<br>".repeat(tags + 1)
+        ));
         not_in_form(&format!(
             "{}{}</a>",
             link(size + 1, letter),
@@ -377,7 +399,9 @@ fn the_grid_places_of_all_cells_are_summed() {
         not_in_form(&row(&format!("{big}{rest}{one_more}")));
     }
     // Over tables, and on `th` as on `td`.
-    let tables = row(&format!(r#"<th colspan="{widest}" rowspan="{widest}"></th>"#));
+    let tables = row(&format!(
+        r#"<th colspan="{widest}" rowspan="{widest}"></th>"#
+    ));
     not_in_form(&tables.repeat(2));
     // One span alone multiplies by 1.
     let wide = format!(r#"<td colspan="{widest}"></td>"#).repeat(most / widest);
@@ -452,8 +476,20 @@ fn a_line_break_and_a_reference_that_can_write_one_count_as_64_characters() {
     // One group short of the number. Each of these and one letter are under 64 characters as written,
     // and over them with one of theirs counted as 64.
     for line in [
-        "\n", "\r", "&#10;", "&#xa;", "&NewLine;", "&", "&quot;", "&apos;", "&AMP;", "&Lt;", "&amp",
-        "&ltx", "& amp;", "&&lt;",
+        "\n",
+        "\r",
+        "&#10;",
+        "&#xa;",
+        "&NewLine;",
+        "&",
+        "&quot;",
+        "&apos;",
+        "&AMP;",
+        "&Lt;",
+        "&amp",
+        "&ltx",
+        "& amp;",
+        "&&lt;",
     ] {
         not_in_form(&lines_in("sub", most - 1, &format!("{line}a")));
     }
@@ -479,7 +515,11 @@ fn a_line_break_and_a_reference_that_can_write_one_count_as_64_characters() {
 fn every_start_tag_counts_the_inline_elements_open_before_it() {
     let most = number("/fragmentForm/maxInlineWork");
     let tags = 40_000;
-    let at = format!("<sub>{}{}</sub>", "<br>".repeat(tags), "\n".repeat(most - tags));
+    let at = format!(
+        "<sub>{}{}</sub>",
+        "<br>".repeat(tags),
+        "\n".repeat(most - tags)
+    );
     taken(&at);
     not_in_form(&format!("{at}<sub><br></sub>"));
     // Nothing counts once it is closed, and an end tag counts nothing.
@@ -495,7 +535,12 @@ fn every_start_tag_counts_the_inline_elements_open_before_it() {
 
 #[test]
 fn the_src_of_an_img_is_judged_as_written() {
-    for src in ["image:0", "image:12", "image:200", "image:99999999999999999999999"] {
+    for src in [
+        "image:0",
+        "image:12",
+        "image:200",
+        "image:99999999999999999999999",
+    ] {
         taken(&format!(r#"<img src="{src}">"#));
     }
     for src in [
@@ -536,7 +581,10 @@ fn the_images_named_are_summed_after_the_form_and_the_counts_before_it() {
     let five = r#"<img src="image:0">"#.repeat(5);
     assert_eq!(refused(&five, &images), Some("image_bytes_shown"));
     // A number of N or more names nothing; an image of any type counts.
-    assert_eq!(refused(&format!(r#"{four}<img src="image:1">"#), &images), None);
+    assert_eq!(
+        refused(&format!(r#"{four}<img src="image:1">"#), &images),
+        None
+    );
     // Out of the form, the form names the refusal; over a count, the count does.
     assert_eq!(
         refused(&format!("{five}<div></div>"), &images),
@@ -699,13 +747,40 @@ fn a_mebibyte_of_the_worst_fragments_is_judged_within_100_ms() {
         ("line feeds in pre", fill("<pre>", "\n", "</pre>"), None),
         ("ampersands in sub", fill("<sub>", "&", "</sub>"), form),
         ("wide letters in sub", fill("<sub>", "😀", "</sub>"), None),
-        ("less-than in a value", fill(r#"<a title=""#, "<", r#""></a>"#), Some("less_than_count")),
+        (
+            "less-than in a value",
+            fill(r#"<a title=""#, "<", r#""></a>"#),
+            Some("less_than_count"),
+        ),
         ("long value", fill(r#"<a title=""#, "a", r#""></a>"#), None),
-        ("br", format!("{deep}{}{undeep}{}", times_of("<br>", 48_900), times_of("x", 800_000)), None),
-        ("pairs", fill("", &format!("<p>{}</p>", times_of("a", 50)), ""), None),
-        ("images", times_of(r#"<img src="image:0" alt="aaaaaaaaaa">"#, 24_000), None),
+        (
+            "br",
+            format!(
+                "{deep}{}{undeep}{}",
+                times_of("<br>", 48_900),
+                times_of("x", 800_000)
+            ),
+            None,
+        ),
+        (
+            "pairs",
+            fill("", &format!("<p>{}</p>", times_of("a", 50)), ""),
+            None,
+        ),
+        (
+            "images",
+            times_of(r#"<img src="image:0" alt="aaaaaaaaaa">"#, 24_000),
+            None,
+        ),
         ("short pairs", times_of("<p></p>", 25_000), None),
-        ("cells", format!("<table><tr>{}</tr></table>", times_of(r#"<td colspan="9" rowspan="4"></td>"#, 24_000)), None),
+        (
+            "cells",
+            format!(
+                "<table><tr>{}</tr></table>",
+                times_of(r#"<td colspan="9" rowspan="4"></td>"#, 24_000)
+            ),
+            None,
+        ),
         ("unfinished tag", fill("<a ", "a", ""), form),
         ("unfinished value", fill(r#"<a title=""#, "a", ""), form),
         ("spaces in a table", fill("<table>", " ", "</table>"), None),

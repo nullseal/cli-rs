@@ -15,9 +15,9 @@ pub use clean::clean;
 pub use container::read;
 #[cfg(test)]
 pub use container::{judge, Clip, Refusal};
+pub use document::document;
 #[cfg(test)]
 pub use pixels::shown_types;
-pub use document::document;
 
 #[cfg(test)]
 mod form_tests;

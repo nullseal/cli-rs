@@ -1180,7 +1180,10 @@ mod tests {
         assert!(files_in(out.path()).is_empty());
         assert!(printed.is_empty());
         let shown = [log_captured(), display_captured()].concat().join("\n");
-        assert!(!shown.contains("Decrypted successfully") && !shown.contains("Saved"), "{shown}");
+        assert!(
+            !shown.contains("Decrypted successfully") && !shown.contains("Saved"),
+            "{shown}"
+        );
     }
 
     /// Task 364 review, M1: one image named past 16 MiB of bytes is refused as damaged, before anything

@@ -66,10 +66,6 @@ pub fn shown_types(images: &[&[u8]]) -> Vec<Option<&'static str>> {
         .iter()
         .map(|image| {
             let kind = image_type(image)?;
-            // A sum once passed stays passed: every image after it is of no type.
-            if drawn > limits.clip_pixel_frames {
-                return None;
-            }
             let size = image_size(kind, image)?;
             let pixels = u64::from(size.width) * u64::from(size.height);
             let framed = pixels.saturating_mul(size.frames);
@@ -90,6 +86,7 @@ pub fn shown_types(images: &[&[u8]]) -> Vec<Option<&'static str>> {
             if scanned > 0 && scanned_in_all > limits.clip_jpeg_pixel_scans {
                 return None;
             }
+            // A sum once passed stays passed: every image after it is of no type either.
             drawn = drawn.saturating_add(framed);
             (drawn <= limits.clip_pixel_frames).then_some(kind)
         })

@@ -66,10 +66,7 @@ pub(crate) fn container_of(case: &Value) -> Vec<u8> {
     let mut kinds = Vec::new();
     for run in [Some(part), part.get("then")].into_iter().flatten() {
         let mut image = unhex(run["hex"].as_str().unwrap());
-        image.resize(
-            image.len() + run["zeros"].as_u64().unwrap_or(0) as usize,
-            0,
-        );
+        image.resize(image.len() + run["zeros"].as_u64().unwrap_or(0) as usize, 0);
         kinds.push((image, count(run)));
     }
     let images: Vec<&[u8]> = kinds

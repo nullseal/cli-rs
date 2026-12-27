@@ -136,7 +136,10 @@ pub(super) fn vp8x(width: u32, height: u32) -> Vec<u8> {
 
 /// An animation frame: its own 16 bytes and a chunk of a picture.
 pub(super) fn anmf() -> Vec<u8> {
-    riff_chunk(b"ANMF", &[vec![0; 16], riff_chunk(b"VP8L", &[0x2f, 0, 0, 0, 0])].concat())
+    riff_chunk(
+        b"ANMF",
+        &[vec![0; 16], riff_chunk(b"VP8L", &[0x2f, 0, 0, 0, 0])].concat(),
+    )
 }
 
 // ── Sizes ────────────────────────────────────────────────────────────────────
@@ -169,15 +172,40 @@ fn each_format_says_its_size_and_frames_in_its_own_header() {
             "{colours}"
         );
     }
+    // A frame with a colour table of its own, full of what would read as an image.
+    for colours in [2, 16, 256] {
+        let mut image = gif(7, 9, &[], 0);
+        image.pop();
+        for _ in 0..3 {
+            image.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0]);
+            image.push(0x80 | (u16::ilog2(colours) as u8 - 1));
+            image.resize(image.len() + 3 * usize::from(colours), 0x2c);
+            image.extend_from_slice(&[2, 2, 0x44, 0x2c, 0]);
+        }
+        image.push(0x3b);
+        assert_eq!(image_size("gif", &image), frames(7, 9, 3), "{colours}");
+    }
     // The screen is grown to the first frame's edge, and by no later one.
-    assert_eq!(image_size("gif", &gif(7, 9, &[[6, 0, 10, 2]], 0)), still(16, 9));
-    assert_eq!(image_size("gif", &gif(7, 9, &[[0, 8, 2, 30]], 0)), still(7, 38));
+    assert_eq!(
+        image_size("gif", &gif(7, 9, &[[6, 0, 10, 2]], 0)),
+        still(16, 9)
+    );
+    assert_eq!(
+        image_size("gif", &gif(7, 9, &[[0, 8, 2, 30]], 0)),
+        still(7, 38)
+    );
     assert_eq!(
         image_size("gif", &gif(7, 9, &[[0, 0, 1, 1], [0, 0, 500, 500]], 0)),
         frames(7, 9, 2)
     );
-    assert_eq!(image_size("webp", &webp(&[vp8(300, 16_383)])), still(300, 16_383));
-    assert_eq!(image_size("webp", &webp(&[vp8l(16_384, 5)])), still(16_384, 5));
+    assert_eq!(
+        image_size("webp", &webp(&[vp8(300, 16_383)])),
+        still(300, 16_383)
+    );
+    assert_eq!(
+        image_size("webp", &webp(&[vp8l(16_384, 5)])),
+        still(16_384, 5)
+    );
     assert_eq!(
         image_size("webp", &webp(&[vp8x(16_777_216, 70_000)])),
         still(16_777_216, 70_000)
@@ -245,7 +273,9 @@ fn a_jpeg_says_its_size_kind_components_and_scans() {
     // A frame header inside a segment (a thumbnail), fill bytes before a marker, bytes that are no
     // marker, and markers with no length.
     tables.extend(segment(0xe1, &frame_header(PROGRESSIVE, 9, 9, 4)));
-    tables.extend_from_slice(&[0x00, 0x42, 0xff, 0x00, 0xff, 0x01, 0xff, 0xd3, 0xff, 0xff, 0xff]);
+    tables.extend_from_slice(&[
+        0x00, 0x42, 0xff, 0x00, 0xff, 0x01, 0xff, 0xd3, 0xff, 0xff, 0xff,
+    ]);
     tables.extend_from_slice(&frame_header(BASELINE, 5, 6, 1)[1..]);
     tables.extend_from_slice(&[0xff, 0xd9]);
     tables.extend(jpeg(PROGRESSIVE, 9_000, 9_000, 4, 50));
@@ -283,6 +313,12 @@ fn a_size_that_cannot_be_read_is_none() {
         ("jpeg", jpeg(BASELINE, 5, 0, 1, 1)),
         ("jpeg", cut(jpeg(BASELINE, 5, 5, 1, 1), 11)),
     ];
+    // The first chunk is `IHDR`, of 13 bytes.
+    for (at, byte) in [(11, 12), (12, b'J')] {
+        let mut broken = png(5, 5, 0);
+        broken[at] = byte;
+        unreadable.push(("png", broken));
+    }
     // Two frame headers are none.
     let mut two = jpeg(BASELINE, 5, 5, 1, 1);
     two.truncate(two.len() - 2);
@@ -385,7 +421,10 @@ fn a_jpeg_of_too_many_scans_is_not_shown() {
     assert!(shown(jpeg(BASELINE, 8, 8, 1, scans)));
     assert!(!shown(jpeg(BASELINE, 8, 8, 1, scans + 1)));
     assert!(!shown(jpeg(PROGRESSIVE, 8, 8, 1, scans + 1)));
-    assert_eq!(image_size("jpeg", &jpeg(BASELINE, 8, 8, 1, scans + 1)), None);
+    assert_eq!(
+        image_size("jpeg", &jpeg(BASELINE, 8, 8, 1, scans + 1)),
+        None
+    );
 }
 
 #[test]
@@ -412,7 +451,15 @@ fn a_jpeg_s_pixels_times_its_scans_have_a_limit_and_so_has_their_sum() {
     over.extend([dot.clone(), dot.clone(), png(1, 1, 0), dot.clone()]);
     assert_eq!(
         types(&over),
-        [Some("jpeg"), Some("jpeg"), Some("jpeg"), None, None, Some("png"), None]
+        [
+            Some("jpeg"),
+            Some("jpeg"),
+            Some("jpeg"),
+            None,
+            None,
+            Some("png"),
+            None
+        ]
     );
     // A small one after the one that passes it, not by its own size.
     let over = [big.clone(), big.clone(), big.clone(), dot.clone()];
@@ -420,7 +467,10 @@ fn a_jpeg_s_pixels_times_its_scans_have_a_limit_and_so_has_their_sum() {
     // A JPEG over its own limit adds nothing to the sum.
     let alone = jpeg(PROGRESSIVE, 4_096, 4_096, 3, 25);
     let mixed = [alone, big.clone(), big, rest];
-    assert_eq!(types(&mixed), [None, Some("jpeg"), Some("jpeg"), Some("jpeg")]);
+    assert_eq!(
+        types(&mixed),
+        [None, Some("jpeg"), Some("jpeg"), Some("jpeg")]
+    );
     // The JPEG that passes the sum counts no pixels: the other types still have all of theirs.
     let eighth = (limit("clipPixelFrames") / 8) as u32;
     let mut images = vec![jpeg(PROGRESSIVE, 4_096, 4_096, 3, 24); 3];
@@ -471,7 +521,10 @@ fn an_image_that_is_not_shown_leaves_its_alt_text() {
     })
     .unwrap();
     let body = super::tests::body_of(&file);
-    assert!(body.starts_with(r#"<p>too large <img src="data:image/png;base64,"#), "{body}");
+    assert!(
+        body.starts_with(r#"<p>too large <img src="data:image/png;base64,"#),
+        "{body}"
+    );
 }
 
 // ── The reviews' recipes ─────────────────────────────────────────────────────
@@ -539,12 +592,21 @@ fn an_image_of_10_mb_is_judged_within_50_ms() {
     let mut jpeg_head = vec![0xff, 0xd8];
     jpeg_head.extend(frame_header(BASELINE, 5, 5, 1));
     let images = [
-        ("chunks", ten_megabytes(png_head.clone(), &png_chunk(b"tEXt", b""))),
-        ("controls", ten_megabytes(png_head, &png_chunk(b"fcTL", b""))),
+        (
+            "chunks",
+            ten_megabytes(png_head.clone(), &png_chunk(b"tEXt", b"")),
+        ),
+        (
+            "controls",
+            ten_megabytes(png_head, &png_chunk(b"fcTL", b"")),
+        ),
         ("fill", ten_megabytes(jpeg_head.clone(), &[0xff])),
         ("zeros", ten_megabytes(jpeg_head.clone(), &[0x00])),
         ("segments", ten_megabytes(jpeg_head, &[0xff, 0xe0, 0, 2])),
-        ("blocks", ten_megabytes(gif_head.clone(), &[0x21, 0xfe, 1, 0, 0])),
+        (
+            "blocks",
+            ten_megabytes(gif_head.clone(), &[0x21, 0xfe, 1, 0, 0]),
+        ),
         (
             "frames",
             ten_megabytes(gif_head, &[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 0]),
@@ -559,4 +621,108 @@ fn an_image_of_10_mb_is_judged_within_50_ms() {
         assert!(took < within(Duration::from_millis(50)), "{name}: {took:?}");
         eprintln!("{name}: {took:?} {got:?}");
     }
+}
+
+// ── Any bytes ────────────────────────────────────────────────────────────────
+
+/// A small generator with a fixed seed (splitmix64), so that a failure is found again.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut n = self.0;
+        n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        n ^ (n >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound.max(1) as u64) as usize
+    }
+
+    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+}
+
+/// A change or a few: a bit, a byte that means something to a format, a cut, bytes put in, taken out
+/// or said again, a length of four bytes overwritten.
+fn mutated(random: &mut Seeded, image: &[u8]) -> Vec<u8> {
+    let mut out = image.to_vec();
+    for _ in 0..1 + random.below(5) {
+        if out.is_empty() {
+            out.push(0);
+        }
+        let at = random.below(out.len());
+        match random.below(7) {
+            0 => out[at] ^= 1 << random.below(8),
+            1 => {
+                let byte = random.next() as u8;
+                out[at] = random.one(&[0, 1, 0xff, 0xc0, 0xc2, 0xd9, 0xda, 0x21, 0x2c, byte]);
+            }
+            2 => out.truncate(at),
+            3 => {
+                let more: Vec<u8> = (0..random.below(6)).map(|_| random.next() as u8).collect();
+                out.splice(at..at, more);
+            }
+            4 => {
+                let end = out.len().min(at + random.below(40));
+                let again = out[at..end].to_vec();
+                out.splice(at..at, again);
+            }
+            5 => {
+                out.drain(at..out.len().min(at + random.below(8)));
+            }
+            _ => {
+                let length = random.next() as u32;
+                let length = random.one(&[0, 1, 16, 0x7fff_ffff, u32::MAX, length]);
+                let end = out.len().min(at + 4);
+                let written = if random.below(2) == 0 {
+                    length.to_be_bytes()
+                } else {
+                    length.to_le_bytes()
+                };
+                out[at..end].copy_from_slice(&written[..end - at]);
+            }
+        }
+    }
+    out
+}
+
+/// Task 374, point 5: no bytes make the header reader panic. This build checks for overflow.
+#[test]
+fn the_header_reader_takes_any_bytes_without_panic() {
+    const IMAGES: usize = 240_000;
+    let whole = [
+        png(640, 480, 3),
+        jpeg(BASELINE, 640, 480, 3, 1),
+        jpeg(PROGRESSIVE, 640, 480, 4, 6),
+        gif(640, 480, &[[0, 0, 4, 4]; 3], 4),
+        webp(&[vp8(640, 480)]),
+        webp(&[vp8l(640, 480)]),
+        webp(&[vp8x(640, 480), anmf(), anmf(), riff_chunk(b"EXIF", b"odd")]),
+    ];
+    let mut random = Seeded(374_500_000);
+    let mut read = 0;
+    for n in 0..IMAGES {
+        let mut image = mutated(&mut random, &whole[n % whole.len()]);
+        // The size a RIFF says is mostly set right again, so that the walk behind it is reached.
+        if image.starts_with(b"RIFF") && image.len() >= 8 && random.below(4) != 0 {
+            let size = (image.len() - 8) as u32;
+            image[4..8].copy_from_slice(&size.to_le_bytes());
+        }
+        // Every reader over every input, its own format's and the others'.
+        for kind in ["png", "jpeg", "gif", "webp"] {
+            if let Some(size) = image_size(kind, &image) {
+                assert!(size.width > 0 && size.height > 0 && size.frames > 0, "{n}");
+                read += 1;
+            }
+        }
+        shown_types(&[&image, &image]);
+    }
+    assert!(
+        read > IMAGES / 4,
+        "{read} sizes read: the walks were reached"
+    );
 }
