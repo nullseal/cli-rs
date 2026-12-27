@@ -411,3 +411,32 @@ async fn an_image_named_past_16_mib_is_refused_quickly_with_little_memory() {
         }
     }
 }
+
+/// Task 374, inventory row 220: a long title on a link round 24,000 paragraphs wrote a file of 1.2 GB
+/// with 3.4 GiB of memory. It is refused before anything parses it, under 32 MB.
+#[tokio::test]
+async fn a_long_title_copied_into_every_paragraph_is_refused_with_under_32_mb() {
+    let fragment = format!(
+        r#"<p><a title="{}">{}</a></p>"#,
+        "a".repeat(50_000),
+        "<p>x</p>".repeat(24_000)
+    );
+    let server = core("html", "", &container(&fragment, &[]), None).await;
+    let out_dir = tempfile::tempdir().unwrap();
+    let dir = out_dir.path().to_str().unwrap();
+    let cost = measured(&server, &["get", ID, "-p", PASSWORD, "-o", dir]).await;
+    let err = text(&cost.out.stderr);
+    assert_eq!(cost.out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("not in the expected form, so nothing was saved"),
+        "{err}"
+    );
+    assert!(!err.contains("Decrypted successfully"), "{err}");
+    assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
+    eprintln!(
+        "row 220: {:?} after open, peak {} KiB",
+        cost.after_open, cost.peak_kib
+    );
+    // 32 MB. The peak is read on Linux only.
+    assert!(cost.peak_kib < 32_000_000 / 1024, "{} KiB", cost.peak_kib);
+}

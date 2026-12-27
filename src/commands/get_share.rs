@@ -88,8 +88,10 @@ pub async fn open(
     let sealed = envelope::open(&decrypted, share_id)?;
     let clear_file = opened.file_metadata.as_ref().map(|fm| (fm.filename.as_str(), fm.mime_type.as_str()));
     sealed.check_against(&opened.content_type, clear_file)?;
-    // Task 364: a web clip whose container is refused ends here as a damaged share does, before
-    // anything says it was opened.
+    // Tasks 364, 374: a web clip is judged here (its container, the form of its fragment, the images
+    // it shows), before any parser sees it and before anything says it was opened; one that is refused
+    // ends as a damaged share does. The count at each embed, later, then refuses nothing: no parser
+    // makes a second `img` of one.
     if sealed.kind == Kind::Html {
         crate::clip::read(&sealed.body)?;
     }

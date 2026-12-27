@@ -474,6 +474,41 @@ fn an_image_that_is_not_shown_leaves_its_alt_text() {
     assert!(body.starts_with(r#"<p>too large <img src="data:image/png;base64,"#), "{body}");
 }
 
+// ── The reviews' recipes ─────────────────────────────────────────────────────
+
+/// Pictures of a few bytes that took a browser gigabytes (reviews 372 and 373): none is shown.
+#[test]
+fn the_picture_bombs_of_the_reviews_are_not_shown() {
+    let dot = [[0, 0, 1, 1]];
+    // A 16,000 by 16,000 canvas in each format; frames without end on a small one.
+    let mut bombs = vec![
+        png(16_000, 16_000, 0),
+        jpeg(BASELINE, 16_000, 16_000, 3, 1),
+        gif(16_000, 16_000, &dot, 0),
+        webp(&[vp8x(16_000, 16_000)]),
+        gif(4_000, 4_000, &[[0, 0, 1, 1]; 5_000], 0),
+        gif(500, 500, &[[0, 0, 1, 1]; 20_000], 0),
+    ];
+    // 50 frames on 5,792 by 5,792, all inside the length the first one claims.
+    let canvas = vp8x(5_792, 5_792);
+    let mut hidden = vec![canvas.clone()];
+    hidden.extend(vec![anmf(); 50]);
+    let mut hidden = webp(&hidden);
+    let first = 12 + canvas.len();
+    let claimed = (hidden.len() - first - 8) as u32;
+    hidden[first + 4..first + 8].copy_from_slice(&claimed.to_le_bytes());
+    bombs.push(hidden);
+    // Scans over every pixel.
+    for (components, scans) in [(1, 100), (3, 100), (4, 100), (3, 12), (4, 6)] {
+        bombs.push(jpeg(PROGRESSIVE, 5_792, 5_792, components, scans));
+    }
+    for (at, bomb) in bombs.into_iter().enumerate() {
+        assert!(!shown(bomb), "{at}");
+    }
+    let many = vec![webp(&[vp8x(16_000, 16_000)]); 200];
+    assert_eq!(types(&many), vec![None; 200]);
+}
+
 // ── Time ─────────────────────────────────────────────────────────────────────
 
 /// The bound of the release build, which the gates run; a debug build only must not hang.

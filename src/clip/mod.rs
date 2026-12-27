@@ -1,6 +1,6 @@
 //! A web clip, the `html` share type (contract `docs/tasks/html-share/CONTRACT.md`): its sealed body
-//! is the container `NSC1`, read by [`read`]; what `get` saves of it is [`document`], whose fragment
-//! has been cleaned.
+//! is the container `NSC1`, read by [`read`], which also judges the form of its fragment; what `get`
+//! saves of it is [`document`], whose fragment has been cleaned.
 
 mod clean;
 mod container;

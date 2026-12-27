@@ -2,9 +2,10 @@
 //! rule written from the contract's text. Every number is read from the leader's `allow-list.json`;
 //! a rule is tried at its number and one past it, so a rule left out, or a number off by one, is seen.
 
-use super::tests::{container, container_of, ALLOW_LIST_JSON, VECTORS_JSON};
-use super::{judge, Refusal};
+use super::tests::{container, container_of, ALLOW_LIST_JSON, FRAGMENTS_JSON, VECTORS_JSON};
+use super::{clean, judge, read, Refusal};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 fn list() -> Value {
     serde_json::from_str(ALLOW_LIST_JSON).unwrap()
@@ -42,6 +43,10 @@ fn not_in_form(fragment: &str) {
         "{}",
         shortened(fragment)
     );
+}
+
+fn times_of(part: &str, n: usize) -> String {
+    part.repeat(n)
 }
 
 fn shortened(fragment: &str) -> String {
@@ -548,4 +553,163 @@ fn the_images_named_are_summed_after_the_form_and_the_counts_before_it() {
     );
     let less = number("/limits/lessThanSigns") + 1;
     assert_eq!(refused(&"<div>".repeat(less), &[]), Some("less_than_count"));
+}
+
+// ── What the cleaner writes ──────────────────────────────────────────────────
+
+/// Task 374, point 2: on every honest set, what `ammonia` writes is itself in the form. `get` does not
+/// judge it again: the sums bound what the fragment makes a parser do, and the fragment is judged
+/// before the one parse there is.
+#[test]
+fn what_the_cleaner_writes_for_every_honest_fragment_is_in_the_form() {
+    let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+    let fragments: Value = serde_json::from_str(FRAGMENTS_JSON).unwrap();
+    let mut honest = Vec::new();
+    for case in vectors["valid"].as_array().unwrap() {
+        // A recipe's runs are cut to 200: the same markup, and no megabyte for an unoptimised cleaner.
+        let fragment = match case["recipe"].get("fragment") {
+            None => read(&container_of(case)).unwrap().fragment.to_owned(),
+            Some(part) => {
+                let mut fragment = part["head"].as_str().unwrap().to_owned();
+                for run in [Some(part), part.get("then")].into_iter().flatten() {
+                    let times = run["count"].as_u64().unwrap().min(200) as usize;
+                    fragment += &run["fill"].as_str().unwrap().repeat(times);
+                    fragment += run["tail"].as_str().unwrap();
+                }
+                fragment
+            }
+        };
+        honest.push((case["name"].to_string(), fragment));
+    }
+    for case in fragments["fragments"].as_array().unwrap() {
+        // The given outputs, and the harmless inputs: what a page a person reads holds.
+        if let Some(output) = case["output"].as_str() {
+            honest.push((format!("{} output", case["id"]), output.to_owned()));
+        }
+        if case["kind"] == "harmless" {
+            let input = case["input"].as_str().unwrap();
+            honest.push((format!("{} input", case["id"]), input.to_owned()));
+        }
+    }
+    assert!(honest.len() > 200, "{}", honest.len());
+    let image: &[u8] = b"x";
+    let mut wrong = Vec::new();
+    for (name, fragment) in honest {
+        let cleaned = clean(&fragment, &[true; 200]);
+        // An empty fragment is what a cleaner returns for nothing; no container holds it.
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some(code) = refused(&cleaned, &[image; 200]) {
+            wrong.push(format!("{name}: {code}: {}", shortened(&cleaned)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ── Time: the recipes that crashed or stalled a cleaner, and the worst fragments ─────
+
+/// Judge a fragment and hold the time to the bound of the release build, which the gates run; a debug
+/// build only must not hang.
+fn judged_quickly(name: &str, fragment: &str, want: Option<&str>) {
+    let images: [&[u8]; 1] = [b"x"];
+    let bytes = container(fragment.as_bytes(), &images);
+    let started = Instant::now();
+    let got = judge(&bytes).err().map(Refusal::code);
+    let took = started.elapsed();
+    assert_eq!(got, want, "{name}");
+    let bound = Duration::from_millis(100);
+    let bound = if cfg!(debug_assertions) {
+        bound * 30
+    } else {
+        bound
+    };
+    assert!(took < bound, "{name}: {took:?}");
+    eprintln!("{name}: {} bytes in {took:?}", fragment.len());
+}
+
+#[test]
+fn the_recipes_that_crashed_or_stalled_a_cleaner_are_refused_at_once() {
+    let form = Some("fragment_form");
+    let times = |part: &str, n: usize| part.repeat(n);
+    // Row 220 (review 364, M2): a long title on a link, copied into every paragraph after it.
+    for letters in [1_000, 10_000, 50_000, 800_000] {
+        let title = times("a", letters);
+        let paragraphs = times("<p>x</p>", 24_000);
+        let open = format!(r#"<p><a title="{title}">{paragraphs}"#);
+        judged_quickly("link title", &open, form);
+        judged_quickly("link title, closed", &format!("{open}</a></p>"), form);
+    }
+    // Review 364, a parser's work.
+    // As many as a fragment holds.
+    let attributes: String = (0..140_000).map(|n| format!(" a{n:x}")).collect();
+    judged_quickly("attributes", &format!("x<body{attributes}>"), form);
+    judged_quickly("attributes on p", &format!("x<p{attributes}>"), form);
+    judged_quickly("nested div", &times("<div>", 49_999), form);
+    judged_quickly("nobr div", &times("<nobr><div>", 24_900), form);
+    judged_quickly("a div", &times("<a><div>", 24_900), form);
+    // Review 372: spans, and inline elements round many lines.
+    for rows in [30, 100, 300, 1_000] {
+        let row = r#"<tr><td colspan="999" rowspan="999"></td></tr>"#;
+        let table = format!("<table><tbody>{}</tbody></table>", times(row, rows));
+        judged_quickly("spans", &table, form);
+    }
+    let wide = times(r#"<td colspan="999"></td>"#, 23_000);
+    judged_quickly(
+        "one wide row",
+        &format!("<table><tr>{wide}</tr></table>"),
+        form,
+    );
+    for subs in [67, 500] {
+        let fragment = format!(
+            "{}{}{}",
+            times("<sub>", subs),
+            times("<p>x</p>y ", 15_000),
+            times("</sub>", subs)
+        );
+        judged_quickly("sub round lines", &fragment, form);
+    }
+    // Review 359 and 369: unclosed marks, and text where no text stands in a table.
+    judged_quickly(
+        "marks",
+        &format!("<p>{}{}", times("<b x=i>", 24_500), times("<p>x", 24_500)),
+        Some("formatting_tags"),
+    );
+    judged_quickly(
+        "text in a table",
+        &format!("<table>{}</table>", times("x<tr></tr>", 20_000)),
+        form,
+    );
+}
+
+#[test]
+fn a_mebibyte_of_the_worst_fragments_is_judged_within_100_ms() {
+    let most = number("/limits/fragmentBytes");
+    let fill = |head: &str, part: &str, tail: &str| {
+        let times = (most - head.len() - tail.len()) / part.len();
+        format!("{head}{}{tail}", part.repeat(times))
+    };
+    let deep = times_of("<blockquote>", 511);
+    let undeep = times_of("</blockquote>", 511);
+    let form = Some("fragment_form");
+    for (name, fragment, want) in [
+        ("text", fill("", "a", ""), None),
+        ("line feeds", fill("", "\n", ""), None),
+        ("ampersands", fill("", "&", ""), None),
+        ("line feeds in pre", fill("<pre>", "\n", "</pre>"), None),
+        ("ampersands in sub", fill("<sub>", "&", "</sub>"), form),
+        ("wide letters in sub", fill("<sub>", "😀", "</sub>"), None),
+        ("less-than in a value", fill(r#"<a title=""#, "<", r#""></a>"#), Some("less_than_count")),
+        ("long value", fill(r#"<a title=""#, "a", r#""></a>"#), None),
+        ("br", format!("{deep}{}{undeep}{}", times_of("<br>", 48_900), times_of("x", 800_000)), None),
+        ("pairs", fill("", &format!("<p>{}</p>", times_of("a", 50)), ""), None),
+        ("images", times_of(r#"<img src="image:0" alt="aaaaaaaaaa">"#, 24_000), None),
+        ("short pairs", times_of("<p></p>", 25_000), None),
+        ("cells", format!("<table><tr>{}</tr></table>", times_of(r#"<td colspan="9" rowspan="4"></td>"#, 24_000)), None),
+        ("unfinished tag", fill("<a ", "a", ""), form),
+        ("unfinished value", fill(r#"<a title=""#, "a", ""), form),
+        ("spaces in a table", fill("<table>", " ", "</table>"), None),
+    ] {
+        judged_quickly(name, &fragment, want);
+    }
 }
