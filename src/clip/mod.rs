@@ -8,15 +8,20 @@ mod document;
 mod form;
 mod list;
 mod markup;
+mod pixels;
 
 #[cfg(test)]
 pub use clean::clean;
 pub use container::read;
 #[cfg(test)]
-pub use container::{image_type, judge, shown_types, Clip, Refusal};
+pub use container::{judge, Clip, Refusal};
+#[cfg(test)]
+pub use pixels::shown_types;
 pub use document::document;
 
 #[cfg(test)]
 mod form_tests;
+#[cfg(test)]
+mod pixels_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -136,11 +136,6 @@ fn counted(fragment: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// For each image the type a reader gives it.
-pub fn shown_types(images: &[&[u8]]) -> Vec<Option<&'static str>> {
-    images.iter().map(|image| image_type(image)).collect()
-}
-
 /// The image type of these bytes by their first bytes alone, `None` for anything else.
 pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
     LIST.image_types

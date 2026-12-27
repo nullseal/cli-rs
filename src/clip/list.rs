@@ -119,6 +119,16 @@ pub(super) struct Limits {
     pub formatting_tag_pattern: String,
     /// The most bytes of images a fragment may show, each counted at every `img` that names it.
     pub image_bytes_shown: usize,
+    /// Of one image: its pixels, its pixels times frames; and the second summed over the clip.
+    pub image_pixels: u64,
+    pub image_pixel_frames: u64,
+    pub clip_pixel_frames: u64,
+    /// A JPEG's scans, its pixels times scans, and that summed over the clip.
+    pub jpeg_scans: u32,
+    pub jpeg_pixel_scans: u64,
+    pub clip_jpeg_pixel_scans: u64,
+    /// The most pixels of a JPEG that is progressive or has more than one scan.
+    pub jpeg_progressive_pixels: u64,
 }
 
 fn from_hex<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {

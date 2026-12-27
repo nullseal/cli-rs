@@ -8,9 +8,10 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Deserialize;
 
 use super::clean::{clean, image_number};
-use super::container::{image_type, Clip};
+use super::container::Clip;
 use super::list::LIST;
 use super::markup::{rewrite_start_tags, StartTag};
+use super::pixels::shown_types;
 use crate::envelope::EnvelopeError;
 
 /// What a link gets from us; the clip's own `rel` does not pass the cleaner.
@@ -42,11 +43,12 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
 });
 
 /// The whole file of `clip`: one page that runs no script, asks for nothing and names no address
-/// outside its links. A clip that would write more bytes of images than the list allows is refused as
-/// damaged: `read` judges that on the raw text, and here it is counted again at every place an image is
-/// embedded, whatever the parser made of the text. Nothing is embedded past the limit.
+/// outside its links. An image of no known type, or too large to draw, leaves its `alt` text. A clip
+/// that would write more bytes of images than the list allows is refused as damaged: `read` judges
+/// that on the raw text, and here it is counted again at every place an image is embedded, whatever
+/// the parser made of the text. Nothing is embedded past the limit.
 pub fn document(clip: &Clip<'_>) -> Result<String, EnvelopeError> {
-    let types: Vec<Option<&str>> = clip.images.iter().map(|image| image_type(image)).collect();
+    let types = shown_types(&clip.images);
     let shown: Vec<bool> = types.iter().map(Option::is_some).collect();
     let cleaned = clean(clip.fragment, &shown);
     // The bytes of images that may still be embedded; `None` once a place has asked for more.
