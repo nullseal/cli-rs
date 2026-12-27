@@ -44,9 +44,35 @@
     "fragmentBytes": 1048576,
     "images": 200,
     "lessThanSigns": 50000,
+    "imageBytesShown": 16777216,
+    "imagePixels": 33554432,
+    "imagePixelFrames": 268435456,
+    "clipPixelFrames": 268435456,
+    "jpegScans": 100,
+    "jpegPixelScans": 402653184,
+    "clipJpegPixelScans": 1073741824,
+    "jpegProgressivePixels": 16777216,
     "formattingTagsWithAttributes": 10,
     "formattingTagPattern": "<(b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)[\\t\\n\\f\\r /]",
-    "formattingTagPatternCase": "asciiAnyCase",
-    "imageBytesShown": 16777216
+    "formattingTagPatternCase": "asciiAnyCase"
+  },
+  "fragmentForm": {
+    "maxOpenElements": 512,
+    "maxCopiedLinkCharacters": 4194304,
+    "maxReopenedWork": 1048576,
+    "maxSpanCells": 1048576,
+    "maxInlineWork": 131072,
+    "inlineElements": ["a", "b", "code", "em", "i", "s", "small", "strong", "u", "sub", "sup", "mark"],
+    "formattingElements": ["a", "b", "code", "em", "i", "s", "small", "strong", "u"],
+    "voidElements": ["br", "hr", "img"],
+    "tableParts": {
+      "caption": ["table"],
+      "thead": ["table"],
+      "tbody": ["table"],
+      "tfoot": ["table"],
+      "tr": ["table", "thead", "tbody", "tfoot"],
+      "td": ["tr"],
+      "th": ["tr"]
+    }
   }
 }

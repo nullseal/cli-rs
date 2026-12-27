@@ -80,14 +80,11 @@ pub(crate) fn container_of(case: &Value) -> Vec<u8> {
 
 #[test]
 fn the_copies_of_the_data_files_have_the_hashes_of_their_readme() {
-    // Task 364's fix pass: this copy has the one key the shared file gets with task 372. Without its
-    // line it is the shared file the other two were copied with.
-    let shared = ALLOW_LIST_JSON.replace(",\n    \"imageBytesShown\": 16777216", "");
     for (name, copy, hash) in [
         (
             "allow-list.json",
-            shared.as_str(),
-            "5e3e44e620819101388527c02853ceb7ce612dc40e65a46e211234c659f75082",
+            ALLOW_LIST_JSON,
+            "53ec8556de74681c3d4f723c0d605fcd50c48af12c8dd57c86dbd762ec0a54ce",
         ),
         (
             "fragments.json",
@@ -97,7 +94,7 @@ fn the_copies_of_the_data_files_have_the_hashes_of_their_readme() {
         (
             "vectors.json",
             VECTORS_JSON,
-            "0a65ff168a3dbaee380e33f776f4975185389e99b40999375410c3af925465da",
+            "8f9d9f444283102695736cac80ce1314c100336e3a0bf0c6f4810ec217261f32",
         ),
     ] {
         assert_eq!(crate::crypto::sha256_bytes(copy.as_bytes()), hash, "{name}");
