@@ -487,6 +487,8 @@ fn a_line_break_and_a_reference_that_can_write_one_count_as_64_characters() {
         "&AMP;",
         "&Lt;",
         "&amp",
+        // Without its semicolon it is none of the four a cleaner writes (review 374, finding 3).
+        "&nbsp",
         "&ltx",
         "& amp;",
         "&&lt;",

@@ -80,10 +80,10 @@ pub fn shown_types(images: &[&[u8]]) -> Vec<Option<&'static str>> {
             if too_large {
                 return None;
             }
-            // Only a JPEG has scans. The one that passes this sum, and every JPEG after it, adds
-            // nothing to the other.
+            // The image that passes this sum, and every JPEG after it, one with no scan too, is of no
+            // type and adds nothing to the other sum.
             scanned_in_all = scanned_in_all.saturating_add(scanned);
-            if scanned > 0 && scanned_in_all > limits.clip_jpeg_pixel_scans {
+            if kind == "jpeg" && scanned_in_all > limits.clip_jpeg_pixel_scans {
                 return None;
             }
             // A sum once passed stays passed: every image after it is of no type either.

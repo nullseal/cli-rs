@@ -290,6 +290,19 @@ fn a_jpeg_says_its_size_kind_components_and_scans() {
     assert_eq!(image_size("jpeg", &tables), Some(size));
 }
 
+/// Review 374, finding 3: a start of image has no length, so a whole JPEG after one more is read; and
+/// a second frame header cut short is not passed over.
+#[test]
+fn a_start_of_image_has_no_length_and_a_second_frame_header_cut_short_counts() {
+    let whole = jpeg(BASELINE, 640, 480, 3, 1);
+    let twice = [vec![0xff, 0xd8], whole.clone()].concat();
+    assert_eq!(image_size("jpeg", &twice), image_size("jpeg", &whole));
+    assert!(image_size("jpeg", &twice).is_some());
+    let mut cut = whole[..whole.len() - 2].to_vec();
+    cut.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+    assert_eq!(image_size("jpeg", &cut), None);
+}
+
 #[test]
 fn a_size_that_cannot_be_read_is_none() {
     let cut = |image: Vec<u8>, to: usize| image[..to].to_vec();
@@ -460,6 +473,13 @@ fn a_jpeg_s_pixels_times_its_scans_have_a_limit_and_so_has_their_sum() {
             Some("png"),
             None
         ]
+    );
+    // Every JPEG after it, one with no scan too, which adds nothing to the sum (review 374, finding 1).
+    let none = jpeg(BASELINE, 1, 1, 1, 0);
+    let over = [big.clone(), big.clone(), big.clone(), none, png(1, 1, 0)];
+    assert_eq!(
+        types(&over),
+        [Some("jpeg"), Some("jpeg"), None, None, Some("png")]
     );
     // A small one after the one that passes it, not by its own size.
     let over = [big.clone(), big.clone(), big.clone(), dot.clone()];
