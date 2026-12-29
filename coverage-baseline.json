@@ -240,6 +240,111 @@
       },
       "complete": false
     },
+    "src/clip/clean.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "complete": true
+    },
+    "src/clip/container.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 98.21,
+        "missed": 2
+      },
+      "complete": false
+    },
+    "src/clip/document.rs": {
+      "lines": {
+        "percent": 97.91,
+        "missed": 1
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 98.11,
+        "missed": 1
+      },
+      "complete": false
+    },
+    "src/clip/form.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "complete": true
+    },
+    "src/clip/list.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "complete": true
+    },
+    "src/clip/markup.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "complete": true
+    },
+    "src/clip/pixels.rs": {
+      "lines": {
+        "percent": 100,
+        "missed": 0
+      },
+      "functions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "regions": {
+        "percent": 100,
+        "missed": 0
+      },
+      "complete": true
+    },
     "src/clipboard.rs": {
       "lines": {
         "percent": 98.94,
@@ -302,15 +407,15 @@
     },
     "src/commands/get.rs": {
       "lines": {
-        "percent": 97.63,
+        "percent": 97.68,
         "missed": 70
       },
       "functions": {
-        "percent": 92.03,
+        "percent": 92.17,
         "missed": 32
       },
       "regions": {
-        "percent": 97.13,
+        "percent": 97.2,
         "missed": 137
       },
       "complete": false
@@ -953,11 +1058,16 @@
     "crates/turn/src/lib.rs": "Only `pub mod` declarations; no executable code, so llvm-cov reports no counts for it.",
     "crates/turn/tests/rfc5769.rs": "Integration-test file (byte-exact RFC 5769 vectors): it is test code, and llvm-cov does not report integration-test sources as measured files.",
     "crates/turn/tests/turn_control.rs": "Integration-test file (the TURN control machine `crates/turn/src/control.rs` driven with a fake clock, task 288): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the lines of `control.rs`.",
+    "src/clip/form_tests.rs": "Test module in a file of its own (`#[cfg(test)] mod form_tests`: the form check of a web clip's fragment, task 374): it is test code, and cargo llvm-cov leaves out files named `*_tests.rs` by default.",
+    "src/clip/mod.rs": "Only `mod` declarations and re-exports (plus doc comments); no executable code, so llvm-cov reports no counts for it.",
+    "src/clip/pixels_tests.rs": "Test module in a file of its own (`#[cfg(test)] mod pixels_tests`: the size a web clip's image claims in its own headers, task 374): it is test code, and cargo llvm-cov leaves out files named `*_tests.rs` by default.",
+    "src/clip/tests.rs": "Test module in a file of its own (`#[cfg(test)] pub(crate) mod tests`: the web clip against the leader's data files, and the helpers other tests use, task 364): it is test code, and cargo llvm-cov leaves out files named `tests.rs` by default.",
     "src/p2p/mod.rs": "Only `pub mod` declarations; no executable code, so llvm-cov reports no counts for it.",
     "src/safe_dir/windows.rs": "The Windows half of `safe_dir` (task 170 part C): `cfg(windows)` code, not compiled where coverage is measured (Linux), so llvm-cov reports no counts for it. It is compiled by `cargo check --offline [--tests] --target x86_64-pc-windows-gnu` and has never been run; its tests run only with `cargo test` on Windows.",
     "src/transfer/mod.rs": "Only `pub mod` declarations (plus doc comments); no executable code, so llvm-cov reports no counts for it.",
     "src/webrtc/relay_tests.rs": "Test module in a file of its own (`#[cfg(test)] mod relay_tests`: two relay-only sessions connected through a fake TURN server on 127.0.0.1, task 311): it is test code, and cargo llvm-cov leaves out files named `*_tests.rs` by default.",
     "tests/clipboard_args.rs": "Integration-test file (the real `nullseal` binary's `share --clipboard` and `get --clipboard` in calls that reach no clipboard, tasks 319 to 321): it is test code, and llvm-cov does not report integration-test sources as measured files.",
+    "tests/get_clip.rs": "Integration-test file (the real `nullseal` binary, `get` on a web clip and on the three other types against a local fake core, task 364): it is test code, and llvm-cov does not report integration-test sources as measured files.",
     "tests/get_share.rs": "Integration-test file (the real `nullseal` binary's `get` against a local fake core, task 120): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the lines `main.rs` gained.",
     "tests/local_tcp.rs": "Integration-test file (the real `nullseal` binary, `share --local` against `get --local` on 127.0.0.1, task 128): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what executes the `--local` glue lines of `share.rs` and `get.rs` (the version check on each side, the data listener and the announcement).",
     "tests/received_names.rs": "Integration-test file (the real `nullseal` binary's `get` against a local fake core that names the file, task 144): it is test code, and llvm-cov does not report integration-test sources as measured files. It is what proves, end to end, that a received name that is not one plain name is refused before anything is written.",

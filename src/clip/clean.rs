@@ -163,3 +163,16 @@ fn text_for_refused_elements(html: &str) -> String {
         true
     })
 }
+
+#[cfg(test)]
+mod tests {
+    /// The list's rules stand behind the builder's own set of attributes: one the builder lets through,
+    /// with no rule in the list, is still taken away.
+    #[test]
+    fn an_attribute_with_no_rule_in_the_list_is_dropped_though_the_builder_allows_it() {
+        let mut cleaner = super::cleaner(&[]);
+        cleaner.add_tag_attributes("a", &["download"]);
+        let written = cleaner.clean(r#"<a title="kept" download="dropped">x</a>"#);
+        assert_eq!(written.to_string(), r#"<a title="kept">x</a>"#);
+    }
+}

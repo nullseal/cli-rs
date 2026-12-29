@@ -746,3 +746,12 @@ fn the_header_reader_takes_any_bytes_without_panic() {
         "{read} sizes read: the walks were reached"
     );
 }
+
+/// A type the walk has no reader for has no size, so it is not shown: a list that names one more type
+/// shows nothing of it until its header can be read.
+#[test]
+fn a_type_with_no_reader_has_no_size() {
+    let image = png(5, 5, 0);
+    assert_eq!(image_size("png", &image), still(5, 5));
+    assert_eq!(image_size("avif", &image), None);
+}

@@ -388,6 +388,43 @@ fn every_broken_vector_is_refused_as_damaged() {
     }
 }
 
+/// A container that ends inside one of its two counts is cut short, not read as a shorter one.
+#[test]
+fn a_container_that_ends_inside_its_fragment_length_is_refused_as_cut_short() {
+    for bytes in [&b"NSC1"[..], b"NSC1\0\0\0"] {
+        assert_eq!(
+            judge(bytes).map(|_| ()),
+            Err(Refusal::Truncated),
+            "{bytes:?}"
+        );
+        assert_eq!(
+            read(bytes).map(|_| ()),
+            Err(EnvelopeError::Damaged),
+            "{bytes:?}"
+        );
+    }
+}
+
+/// A signature the list gives in other than hexadecimal ends the reading of the list: read as fewer
+/// bytes, it would match images it does not name.
+#[test]
+fn an_allow_list_whose_signature_is_not_hexadecimal_is_not_read() {
+    let with = |hex: Value| {
+        let mut list = json(ALLOW_LIST_JSON);
+        list["imageTypes"][0]["anyOf"][0][0]["hex"] = hex;
+        serde_json::from_value::<super::list::AllowList>(list).map(|_| ())
+    };
+    assert!(with("89504e47".into()).is_ok());
+    for bad in ["zz", "895"] {
+        assert_eq!(
+            with(bad.into()).unwrap_err().to_string(),
+            "not hex",
+            "{bad}"
+        );
+    }
+    assert!(with(89.into()).is_err(), "a number is no string of digits");
+}
+
 #[test]
 fn the_formatting_pattern_counts_any_case_and_every_separator_the_list_names() {
     let refused = |one: &str, n: usize| {
@@ -742,6 +779,27 @@ fn a_tag_ends_at_the_first_gt_outside_quotes() {
         true
     });
     assert_eq!(rewritten, "a > b <c>x");
+}
+
+/// Markup cut off inside a tag (the cleaner writes none): nothing of it is lost, and a value whose
+/// quote never closes is not read as an attribute.
+#[test]
+fn a_tag_that_never_ends_is_copied_as_it_is_and_its_open_value_is_no_attribute() {
+    for (cut, alt) in [
+        (r#"x<img alt="whole" title="open>"#, Some("whole")),
+        (r#"x<img alt="whole" title="open"#, None),
+    ] {
+        let mut found = Vec::new();
+        let rewritten = super::markup::rewrite_start_tags(cut, |tag, _| {
+            found.push((
+                tag.value("alt").map(str::to_owned),
+                tag.value("title").is_some(),
+            ));
+            false
+        });
+        assert_eq!(rewritten, cut);
+        assert_eq!(found, [(alt.map(str::to_owned), false)], "{cut}");
+    }
 }
 
 // ── The writer's time (review 374, finding 2) ────────────────────────────────
