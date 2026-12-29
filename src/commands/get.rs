@@ -2690,6 +2690,34 @@ mod tests {
         );
     }
 
+    /// Core answers over HTTP and refuses the realtime connection: `get` ends there, with that error.
+    #[tokio::test]
+    async fn p2p_a_refused_socket_connection_ends_get_with_an_error() {
+        let (server, url) = mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/p2p/sessions/sess05"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sessionId": "sess05", "status": "waiting", "expiresAt": "", "proofMetadata": session_proof_metadata()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/p2p/sessions/sess05/verify"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_str().unwrap().to_owned();
+
+        // No route for the socket: the upgrade is answered 404.
+        let mut log = collector();
+        let ran = run("p2p/sess05", "password", Some(dir), Some(url), false, ExtractOpts::default(), &mut log);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(60), ran).await.expect("ends").unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert_eq!(seen_paths(&server).await.last().map(String::as_str), Some("/socket.io/"));
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
     #[tokio::test]
     async fn bare_six_character_code_goes_straight_to_the_p2p_flow() {
         let (server, url) = mock_server().await;
@@ -3735,6 +3763,20 @@ mod tests {
         assert!(ran.printed.is_empty(), "{:?}", ran.printed);
         assert!(!ran.shown.contains("CANARY"), "{}", ran.shown);
         assert!(std::fs::read_to_string(out.path().join("nullseal-k7m29xqp4tna.html")).unwrap().contains("CLIP-CANARY"));
+    }
+
+    /// `open` judges a web clip before `deliver` has it; `deliver` still saves nothing of one that is
+    /// not a clip, and says the share is damaged.
+    #[test]
+    fn deliver_refuses_a_damaged_web_clip_and_saves_no_file() {
+        for body in [b"NSC1".to_vec(), crate::clip::tests::container(b"<script>x</script>", &[])] {
+            let out = tempfile::tempdir().unwrap();
+            let dir = out.path().to_str().unwrap();
+            let err = super::deliver(&body, &crate::envelope::Kind::Html, "k7m29xqp4tna", Some(dir), ExtractOpts::default(), &mut collector())
+                .unwrap_err();
+            assert_eq!(err.to_string(), crate::envelope::EnvelopeError::Damaged.to_string());
+            assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+        }
     }
 
     /// Every kind of character a copy could change, and a canary no line may hold.
