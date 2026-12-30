@@ -112,7 +112,7 @@ fn the_copies_of_the_data_files_have_the_hashes_of_their_readme() {
         (
             "clip-document.json",
             DOCUMENT_JSON,
-            "3ca2a9cf10dbd679ac0c12668a8a3515fbd68495f4df94ffa145c417d6342f21",
+            "1f52c678f3acdc36d52c222395d8f4bc5a9789460afd1024de01533a6918e93b",
         ),
     ] {
         assert_eq!(crate::crypto::sha256_bytes(copy.as_bytes()), hash, "{name}");
